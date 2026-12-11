@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestParseRolloutHeadAndTail(t *testing.T) {
@@ -73,6 +74,10 @@ func TestCollectJoinsFDToRollout(t *testing.T) {
 	if err := os.WriteFile(path, []byte(body), 0644); err != nil {
 		t.Fatal(err)
 	}
+	lastWrite := time.Unix(1700000000, 0)
+	if err := os.Chtimes(path, lastWrite, lastWrite); err != nil {
+		t.Fatal(err)
+	}
 	fds := map[int32][]string{
 		4128056: {path, filepath.Join(home, "thread-writer-locks", "01dead.lock")},
 	}
@@ -82,6 +87,9 @@ func TestCollectJoinsFDToRollout(t *testing.T) {
 	}
 	if len(ovs) != 1 || ovs[0].PID != 4128056 {
 		t.Fatalf("codex-fd-join-to-pid violated: %+v", ovs)
+	}
+	if !ovs[0].UpdatedAt.Equal(lastWrite) {
+		t.Fatalf("activity must date the rollout write: got %v, want %v", ovs[0].UpdatedAt, lastWrite)
 	}
 	if ovs[0].ProvenName != "Luna" || ovs[0].Project != "aitop" {
 		t.Fatalf("codex-luna-project violated: name=%q proj=%q", ovs[0].ProvenName, ovs[0].Project)

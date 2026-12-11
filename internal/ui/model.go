@@ -35,6 +35,7 @@ type Model struct {
 	src     *atomic.Pointer[snapshot.Snapshot]
 	styles  *Styles
 	shaper  *shaper
+	display *snapshot.Snapshot
 	enqueue func(act.Intent) error
 
 	width, height int
@@ -50,6 +51,7 @@ type Model struct {
 	sparkAt       time.Time
 	now           func() time.Time
 
+	actionKey  string // row that opened a table prompt or confirmation
 	confirmOp  act.Op
 	promptMode string
 	prompt     string
@@ -148,6 +150,10 @@ func (m *Model) absorb(now time.Time) {
 
 func (m *Model) reshape(now time.Time) {
 	s := m.snap()
+	if s != nil && !m.shaper.showInactive {
+		s = currentSnapshot(s, now)
+	}
+	m.display = s
 	if s == nil {
 		m.lines = nil
 		m.graphLines = nil
@@ -308,8 +314,7 @@ func (m Model) key(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.detail = !m.detail
 		m.clampScroll()
 	case "d":
-		m.shaper.showDone = !m.shaper.showDone
-		m.reshape(now)
+		m.toggleInactive(now)
 	case "/":
 		m.filterMode = true
 	case "esc":
@@ -345,7 +350,19 @@ func (m Model) key(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "tab":
 		m.setGraphView(!m.graphView)
 	}
+	if m.confirmOp != "" || m.promptMode != "" {
+		if m.cursor >= len(m.lines) {
+			m.confirmOp, m.promptMode = "", ""
+		} else {
+			m.actionKey = m.lines[m.cursor].key
+		}
+	}
 	return m, nil
+}
+
+func (m *Model) toggleInactive(now time.Time) {
+	m.shaper.showInactive = !m.shaper.showInactive
+	m.reshape(now)
 }
 
 // graphKey is the graph pane's whole keymap. The action keys are absent by
@@ -356,6 +373,8 @@ func (m Model) graphKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "q", "ctrl+c":
 		return m, tea.Quit
+	case "d":
+		m.toggleInactive(m.now())
 	case "1":
 		m.setGraphView(false)
 	case "2":
@@ -584,6 +603,10 @@ func targetFromRow(r types.Row) act.Target {
 }
 
 func (m *Model) pushIntent(op act.Op, confirmed bool, args string) {
+	if (m.confirmOp != "" || m.promptMode != "") && !m.actionRowSelected() {
+		m.lastErr = "selected row left the view"
+		return
+	}
 	if m.cursor >= len(m.lines) || op == "" {
 		return
 	}
@@ -625,15 +648,23 @@ func targetFromLine(l line) act.Target {
 	}
 }
 
+func (m Model) actionRowSelected() bool {
+	return m.cursor < len(m.lines) && m.lines[m.cursor].key == m.actionKey
+}
+
 func (m Model) confirmLine() string {
-	if m.confirmOp == "" || m.cursor >= len(m.lines) {
+	if m.confirmOp == "" {
 		return ""
 	}
-	l := m.lines[m.cursor]
+	if m.confirmOp != act.OpMerge && !m.actionRowSelected() {
+		return "selected row left the view [esc]"
+	}
 	switch m.confirmOp {
 	case act.OpKill:
+		l := m.lines[m.cursor]
 		return fmt.Sprintf("kill %s pid %d? [y/N]", l.name, l.row.Process.PID)
 	case act.OpRestart:
+		l := m.lines[m.cursor]
 		return fmt.Sprintf("restart %s pid %d? [y/N]", l.name, l.row.Process.PID)
 	case act.OpMerge:
 		w := m.splitLeft
@@ -691,32 +722,32 @@ func (m Model) filterKey(msg tea.KeyMsg) Model {
 
 func (m Model) View() string {
 	return m.styles.render(frame{
-		snap:       m.snap(),
-		lines:      m.lines,
-		census:     m.census,
-		width:      m.width,
-		height:     m.height,
-		cursor:     m.cursor,
-		scroll:     m.scroll,
-		detail:     m.detail,
-		filterMode: m.filterMode,
-		filter:     m.shaper.filter,
-		sort:       m.shaper.sort,
-		reverse:    m.shaper.reverse,
-		showDone:   m.shaper.showDone,
-		spark:      m.spark,
-		now:        m.now(),
-		confirm:    m.confirmLine(),
-		promptMode: m.promptMode,
-		prompt:     m.prompt,
-		lastErr:    m.lastErr,
-		mode:       m.mode,
-		pagerRow:   m.pagerRow,
-		splitLeft:  m.splitLeft,
-		splitRight: m.splitRight,
-		splitFocus: m.splitFocus,
-		graphView:  m.graphView,
-		graphLines: m.graphLines,
+		snap:         m.display,
+		lines:        m.lines,
+		census:       m.census,
+		width:        m.width,
+		height:       m.height,
+		cursor:       m.cursor,
+		scroll:       m.scroll,
+		detail:       m.detail,
+		filterMode:   m.filterMode,
+		filter:       m.shaper.filter,
+		sort:         m.shaper.sort,
+		reverse:      m.shaper.reverse,
+		showInactive: m.shaper.showInactive,
+		spark:        m.spark,
+		now:          m.now(),
+		confirm:      m.confirmLine(),
+		promptMode:   m.promptMode,
+		prompt:       m.prompt,
+		lastErr:      m.lastErr,
+		mode:         m.mode,
+		pagerRow:     m.pagerRow,
+		splitLeft:    m.splitLeft,
+		splitRight:   m.splitRight,
+		splitFocus:   m.splitFocus,
+		graphView:    m.graphView,
+		graphLines:   m.graphLines,
 	})
 }
 
@@ -733,16 +764,12 @@ func RenderGraph(s *snapshot.Snapshot, t theme.Theme, width, height int, now tim
 }
 
 func renderOnce(s *snapshot.Snapshot, t theme.Theme, width, height int, now time.Time, graphView bool) string {
-	m := New(nil, t, nil)
+	var src atomic.Pointer[snapshot.Snapshot]
+	src.Store(s)
+	m := New(&src, t, nil)
+	m.now = func() time.Time { return now }
 	m.width, m.height = width, height
 	m.graphView = graphView
-	if s != nil {
-		m.lines = m.shaper.shape(s.Rows, s.Host, now)
-		m.census = takeCensus(s.Rows)
-		m.graphLines = flattenGraph(s.Graph)
-	}
-	return m.styles.render(frame{
-		snap: s, lines: m.lines, census: m.census, width: width, height: height,
-		sort: m.shaper.sort, now: now, graphView: graphView, graphLines: m.graphLines,
-	})
+	m.reshape(now)
+	return m.View()
 }

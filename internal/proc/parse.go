@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Tuklus-Labs/aitop/internal/types"
 )
@@ -20,6 +21,11 @@ type Stat struct {
 	Stime     uint64
 	StartTime uint64
 	RSSPages  uint64
+	// ArgStart and ArgEnd bound argv in the process's memory (fields 48, 49).
+	// An exec replaces the address space, so they move even when the comm
+	// stays. The kernel shows 0 to a reader that may not inspect the process.
+	ArgStart uint64
+	ArgEnd   uint64
 }
 
 type Sample struct {
@@ -48,6 +54,11 @@ func ParseStat(line string) (Stat, error) {
 	stime, _ := strconv.ParseUint(rest[12], 10, 64)
 	start, _ := strconv.ParseUint(rest[19], 10, 64)
 	rss, _ := strconv.ParseUint(rest[21], 10, 64)
+	var argStart, argEnd uint64
+	if len(rest) > 46 {
+		argStart, _ = strconv.ParseUint(rest[45], 10, 64)
+		argEnd, _ = strconv.ParseUint(rest[46], 10, 64)
+	}
 	state := byte(0)
 	if rest[0] != "" {
 		state = rest[0][0]
@@ -61,6 +72,8 @@ func ParseStat(line string) (Stat, error) {
 		Stime:     stime,
 		StartTime: start,
 		RSSPages:  rss,
+		ArgStart:  argStart,
+		ArgEnd:    argEnd,
 	}, nil
 }
 
@@ -140,22 +153,82 @@ func CPUPercent(prev, cur Sample, clkTck int64, wallSec float64) (float64, bool)
 	return 100.0 * float64(d) / float64(clkTck) / wallSec, true
 }
 
-func Walk(root string) ([]types.Process, error) {
+// Walk collects one process sample. Timer-based callers retain a Walker
+// to cache Linux process details between samples.
+func Walk(root string) ([]types.Process, error) { return NewWalker().Walk(root, time.Now()) }
+
+// detailTTL is how old a process's cmdline, exe, cwd and cgroup may get
+// before they are read again. One second is the cadence the session overlays
+// refresh at. It is a time, not a count of walks: at --interval 1s every walk
+// reads every detail, as it always did.
+const detailTTL = time.Second
+
+// detailSpread is how many slots of the TTL first reads are spread over, so
+// that a box full of processes seen on the same walk is not refreshed on the
+// same walk a second later.
+const detailSpread = 10
+
+type detailKey struct {
+	pid   int32
+	start uint64
+}
+
+// detail is what a process says about itself that seldom changes, and what
+// stat said about the process when it was read.
+type detail struct {
+	comm     string
+	argStart uint64
+	argEnd   uint64
+	cmdline  []string
+	exe      string
+	cwd      string
+	cgroup   string
+	readAt   time.Time
+	walk     uint64 // last walk that saw the process
+}
+
+// Walker is Walk with a memory, for the 100ms path.
+//
+// stat is read on every walk: it is the CPU and RSS sample, and it names the
+// process (pid, start time, comm). The details behind a candidate (cmdline,
+// exe, cwd, cgroup) are four more reads per process and change rarely. A
+// Walker reads them when it first sees a process, and again:
+//   - at once when stat shows another program in the same pid: the comm
+//     changed, or argv moved (an exec replaces the address space, so a
+//     python3 that execs python3 is seen too, wherever the kernel lets us
+//     see the addresses, which is every process of our own user);
+//   - otherwise when they are detailTTL old.
+//
+// The root and the time are the caller's on each walk. A walk of a different
+// root starts with nothing remembered. A Walker belongs to one goroutine. The
+// cmdline slice in a returned Process is shared with later walks: read it,
+// never write it. On Darwin, the default root uses a fresh native sample;
+// other roots keep the Linux-shaped fixture parser.
+type Walker struct {
+	root        string
+	page        int
+	walks       uint64
+	details     map[detailKey]detail
+	detailReads uint64 // processes whose details were read from /proc, over all walks
+}
+
+func NewWalker() *Walker {
+	return &Walker{page: os.Getpagesize(), details: map[detailKey]detail{}}
+}
+
+func (w *Walker) Walk(root string, now time.Time) ([]types.Process, error) {
+	if root != w.root {
+		w.root = root
+		w.details = map[detailKey]detail{}
+	}
 	if nativeRoot(root) {
 		return walkNative()
 	}
-	return walkProc(root)
-}
-
-// walkProc walks a Linux-shaped procfs tree. Keeping this path separate from
-// Walk lets tests and fixture-backed callers retain the same parser on every
-// OS while the production Darwin path uses libproc.
-func walkProc(root string) ([]types.Process, error) {
 	ents, err := os.ReadDir(root)
 	if err != nil {
 		return nil, err
 	}
-	page := os.Getpagesize()
+	w.walks++
 	var out []types.Process
 	for _, e := range ents {
 		if !e.IsDir() {
@@ -166,11 +239,17 @@ func walkProc(root string) ([]types.Process, error) {
 		if err != nil {
 			continue
 		}
-		p, err := readOne(root, name, int32(pid), page)
+		p, err := w.readOne(name, int32(pid), now)
 		if err != nil {
 			continue
 		}
 		out = append(out, p)
+	}
+	// A process not seen on this walk is gone; a reused pid has a new start time.
+	for k, d := range w.details {
+		if d.walk != w.walks {
+			delete(w.details, k)
+		}
 	}
 	return out, nil
 }
@@ -186,6 +265,9 @@ var fullComms = map[string]bool{
 	"python": true, "python3": true, "Python": true, "hermes": true,
 	"parlor-doorman": true, "parlor-impulse": true, "parlor_relayd": true, "charon": true,
 	"ollama": true, "llama-server": true, "local-brain": true, "vllm": true,
+	"llamafile": true, "llama-swap": true, "koboldcpp": true, "local-ai": true,
+	"sglang": true, "trtllm-serve": true, "tritonserver": true, "ovms": true,
+	"text-generation": true, // TGI launcher/router names truncated to a 15-byte comm.
 }
 
 var cmdlineComms = map[string]bool{
@@ -224,6 +306,11 @@ func fuzzyAgent(comm string) bool {
 		return true
 	}
 	l := strings.ToLower(comm)
+	for _, prefix := range []string{"conflux", "vllm", "text-generation-"} {
+		if strings.HasPrefix(l, prefix) {
+			return true
+		}
+	}
 	if version, ok := strings.CutPrefix(l, "python"); ok && (version == "2" || version == "3" || versionComm(version)) {
 		return true
 	}
@@ -235,8 +322,8 @@ func fuzzyAgent(comm string) bool {
 	return false
 }
 
-func readOne(root, name string, pid int32, page int) (types.Process, error) {
-	dir := filepath.Join(root, name)
+func (w *Walker) readOne(name string, pid int32, now time.Time) (types.Process, error) {
+	dir := filepath.Join(w.root, name)
 	statb, err := os.ReadFile(filepath.Join(dir, "stat"))
 	if err != nil {
 		return types.Process{}, err
@@ -252,7 +339,7 @@ func readOne(root, name string, pid int32, page int) (types.Process, error) {
 		PPID:      st.PPID,
 		StartTime: st.StartTime,
 		Comm:      st.Comm,
-		RSS:       st.RSSPages * uint64(page),
+		RSS:       st.RSSPages * uint64(w.page),
 		Utime:     st.Utime,
 		Stime:     st.Stime,
 		State:     st.State,
@@ -260,16 +347,41 @@ func readOne(root, name string, pid int32, page int) (types.Process, error) {
 	if !Candidate(st.Comm) {
 		return p, nil
 	}
-	if raw, err := os.ReadFile(filepath.Join(dir, "cmdline")); err == nil {
-		p.Cmdline = ParseCmdline(raw)
+	key := detailKey{pid: pid, start: st.StartTime}
+	d, known := w.details[key]
+	switch {
+	case !known:
+		d = readDetail(dir, st)
+		w.detailReads++
+		// Backdate by a pid-chosen share of the TTL: the first refreshes of
+		// processes that all appeared on one walk land on different walks.
+		d.readAt = now.Add(-detailTTL * time.Duration(uint32(pid)%detailSpread) / detailSpread)
+	case d.comm != st.Comm || d.argStart != st.ArgStart || d.argEnd != st.ArgEnd || now.Sub(d.readAt) >= detailTTL:
+		d = readDetail(dir, st)
+		w.detailReads++
+		d.readAt = now
 	}
-	if !fullComms[st.Comm] && !fuzzyAgent(st.Comm) {
-		return p, nil
-	}
-	p.Exe, _ = os.Readlink(filepath.Join(dir, "exe"))
-	p.CWD, _ = os.Readlink(filepath.Join(dir, "cwd"))
-	if gb, err := os.ReadFile(filepath.Join(dir, "cgroup")); err == nil {
-		p.Cgroup = strings.TrimSpace(string(gb))
-	}
+	d.walk = w.walks
+	w.details[key] = d
+	p.Cmdline, p.Exe, p.CWD, p.Cgroup = d.cmdline, d.exe, d.cwd, d.cgroup
 	return p, nil
+}
+
+// readDetail reads what a candidate's tier allows: cmdline for all, and exe,
+// cwd and cgroup for comms that can be an agent or a named sidecar.
+func readDetail(dir string, st Stat) detail {
+	comm := st.Comm
+	d := detail{comm: comm, argStart: st.ArgStart, argEnd: st.ArgEnd}
+	if raw, err := os.ReadFile(filepath.Join(dir, "cmdline")); err == nil {
+		d.cmdline = ParseCmdline(raw)
+	}
+	if !fullComms[comm] && !fuzzyAgent(comm) {
+		return d
+	}
+	d.exe, _ = os.Readlink(filepath.Join(dir, "exe"))
+	d.cwd, _ = os.Readlink(filepath.Join(dir, "cwd"))
+	if gb, err := os.ReadFile(filepath.Join(dir, "cgroup")); err == nil {
+		d.cgroup = strings.TrimSpace(string(gb))
+	}
+	return d
 }

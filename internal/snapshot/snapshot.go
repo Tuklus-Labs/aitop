@@ -11,6 +11,7 @@ import (
 	"github.com/Tuklus-Labs/aitop/internal/overlay/claude"
 	"github.com/Tuklus-Labs/aitop/internal/overlay/forks"
 	"github.com/Tuklus-Labs/aitop/internal/overlay/grok"
+	"github.com/Tuklus-Labs/aitop/internal/overlay/hermes"
 	"github.com/Tuklus-Labs/aitop/internal/present"
 	"github.com/Tuklus-Labs/aitop/internal/proc"
 	"github.com/Tuklus-Labs/aitop/internal/types"
@@ -104,6 +105,8 @@ func Capture(procRoot, grokHome, claudeHome string) ([]types.Row, error) {
 		p.Tag = r.Tag
 		classified = append(classified, p)
 	}
+	// rollup folds some processes away; a config directory is found through any of them.
+	all := append([]types.Process(nil), classified...)
 	classified, fold := rollup(classified)
 	var ovs []types.Overlay
 	if grokHome != "" {
@@ -112,10 +115,11 @@ func Capture(procRoot, grokHome, claudeHome string) ([]types.Row, error) {
 		}
 	}
 	if claudeHome != "" {
-		if c, err := claude.Collect(claudeHome); err == nil {
+		if c, err := claude.CollectHomes(claude.Homes(procRoot, claudeHome, all)); err == nil {
 			ovs = append(ovs, c...)
 		}
 	}
+	ovs = append(ovs, hermes.Collect(procRoot, all)...)
 	ovs = remapFolded(ovs, fold)
 	return join.Join(classified, ovs), nil
 }

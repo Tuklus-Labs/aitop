@@ -180,32 +180,32 @@ func (s *Styles) boxLine(content string, width int) string {
 
 // frame is everything one paint needs, captured from the model.
 type frame struct {
-	snap       *snapshot.Snapshot
-	lines      []line
-	census     census
-	width      int
-	height     int
-	cursor     int
-	scroll     int
-	detail     bool
-	filterMode bool
-	filter     string
-	sort       sortKey
-	reverse    bool
-	showDone   bool
-	spark      []float64
-	now        time.Time
-	confirm    string
-	promptMode string
-	prompt     string
-	lastErr    string
-	mode       viewMode
-	pagerRow   types.Row
-	splitLeft  types.Row
-	splitRight types.Row
-	splitFocus int
-	graphView  bool
-	graphLines []graphLine
+	snap         *snapshot.Snapshot
+	lines        []line
+	census       census
+	width        int
+	height       int
+	cursor       int
+	scroll       int
+	detail       bool
+	filterMode   bool
+	filter       string
+	sort         sortKey
+	reverse      bool
+	showInactive bool
+	spark        []float64
+	now          time.Time
+	confirm      string
+	promptMode   string
+	prompt       string
+	lastErr      string
+	mode         viewMode
+	pagerRow     types.Row
+	splitLeft    types.Row
+	splitRight   types.Row
+	splitFocus   int
+	graphView    bool
+	graphLines   []graphLine
 }
 
 func (s *Styles) render(f frame) string {
@@ -418,6 +418,9 @@ func (s *Styles) renderTable(b *strings.Builder, f frame, tableH int) {
 	}
 	if len(f.lines) == 0 {
 		msg := s.Dim.Render(" no agent-shaped processes")
+		if f.snap != nil && len(f.snap.Rows) == 0 && !f.showInactive {
+			msg = s.Dim.Render(" no agent-shaped processes in the live view")
+		}
 		if f.filter != "" {
 			msg = s.Dim.Render(" nothing matches ") + s.Text.Render(f.filter)
 		}
@@ -464,6 +467,7 @@ func (s *Styles) renderTable(b *strings.Builder, f frame, tableH int) {
 			// the tail because it only ever says "you are already here": the
 			// way BACK is on the pane's own short key row, which always fits.
 			s.key("2", "graph"),
+			s.inactiveKey(f.showInactive),
 			s.key("↑↓j", "move"),
 			s.key("f", "fork"),
 			s.key("m", "msg"),
@@ -486,6 +490,13 @@ func (s *Styles) renderTable(b *strings.Builder, f frame, tableH int) {
 	if f.detail {
 		b.WriteByte('\n')
 	}
+}
+
+func (s *Styles) inactiveKey(shown bool) string {
+	if shown {
+		return s.key("d", "hide inactive")
+	}
+	return s.key("d", "show inactive")
 }
 
 func (s *Styles) key(k, label string) string {
@@ -1116,6 +1127,7 @@ func (s *Styles) renderGraph(b *strings.Builder, f frame, h int) {
 		s.key("q", "quit"),
 		s.key("↑↓j", "move"),
 		s.key("1", "table"),
+		s.inactiveKey(f.showInactive),
 		s.key("2", "graph"),
 	}
 	var right []string

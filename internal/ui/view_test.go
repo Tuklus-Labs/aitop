@@ -1014,8 +1014,20 @@ func lineIndex(frame, needle string) int {
 	return -1
 }
 
+// The full forest includes finished parents and their original edges.
+func graphWithHistory(s *snapshot.Snapshot) string {
+	src := &atomic.Pointer[snapshot.Snapshot]{}
+	src.Store(s)
+	m := New(src, theme.Nightfable(), nil)
+	m.now = func() time.Time { return now }
+	var tui tea.Model = m
+	tui, _ = tui.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	tui, _ = tui.Update(tickMsg(now))
+	return press(press(tui, "2"), "d").View()
+}
+
 func TestGraphPaneRendersSpawnForest(t *testing.T) {
-	out := ansi.Strip(RenderGraph(graphFixture(), theme.Nightfable(), 100, 30, now))
+	out := ansi.Strip(graphWithHistory(graphFixture()))
 	lines := strings.Split(out, "\n")
 	for _, want := range []string{"aegis-79", "impl-t6", "01a022e3", "codex-worker", "fable-5", "gpt-5.6-sol"} {
 		if lineIndex(out, want) < 0 {
@@ -1052,7 +1064,7 @@ func TestGraphPaneRendersSpawnForest(t *testing.T) {
 }
 
 func TestGraphPaneMarksGhostAndPartial(t *testing.T) {
-	raw := RenderGraph(graphFixture(), theme.Nightfable(), 100, 30, now)
+	raw := graphWithHistory(graphFixture())
 	out := ansi.Strip(raw)
 	st := NewStyles(theme.Nightfable())
 
@@ -1431,7 +1443,7 @@ func TestGraphPaneDuplicateSpawnEdgeDrawsOneChild(t *testing.T) {
 		Source: graphGrokID, Target: graphAgentID, Type: graph.EdgeSpawn,
 		Provenance: graph.ProvenanceNative, Relationship: "aimpl-t6", Lifecycle: graph.LifecycleActive,
 	})
-	two := ansi.Strip(RenderGraph(s, theme.Nightfable(), 100, 30, now))
+	two := ansi.Strip(graphWithHistory(s))
 	if !strings.Contains(two, "↩ impl-t6") {
 		t.Fatalf("graph-pane-keeps-a-real-second-parent rule violated: two different parents of one child must still draw a back reference:\n%s", two)
 	}

@@ -203,6 +203,15 @@ func merge(a, b types.Overlay) types.Overlay {
 	if a.ContextFill == nil {
 		a.ContextFill = b.ContextFill
 	}
+	if !a.Usage.Known && b.Usage.Known {
+		a.Usage = b.Usage
+	}
+	if a.TokPerSec == nil {
+		a.TokPerSec = b.TokPerSec
+	}
+	if a.WindowSource == "" {
+		a.WindowSource = b.WindowSource
+	}
 	if a.CostUSD == nil {
 		a.CostUSD = b.CostUSD
 	}

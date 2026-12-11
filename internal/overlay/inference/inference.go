@@ -1,11 +1,12 @@
 // Package inference asks local model servers what they are doing. A local
 // backend has no session file; its tokens live behind HTTP:
 //
-//   - llama-server: /slots (per-slot context, on by default on this build),
-//     /props (alias, model path, whether /metrics is enabled), /metrics
-//     (lifetime prompt/predicted tokens, only with --metrics).
-//   - vLLM: /metrics (Prometheus, on by default: requests running, KV cache
-//     fill, lifetime prompt/generation tokens), /v1/models (id, max_model_len).
+//   - llama.cpp-family servers (llama-server, local-brain, Conflux): /slots,
+//     /props and, when enabled, /metrics.
+//   - vLLM and SGLang: Prometheus /metrics plus model/context metadata.
+//   - Ollama: /api/ps (loaded models, context, VRAM; it has no token counters).
+//   - TGI: /info and /metrics.
+//   - Generic OpenAI-compatible servers: /v1/models.
 //
 // A busy llama-server answered /slots in >2s while generating, so probes run
 // on their own goroutine and publish the last good answer; the overlay
@@ -17,7 +18,9 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -28,21 +31,23 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Tuklus-Labs/aitop/internal/classify"
 	"github.com/Tuklus-Labs/aitop/internal/proc"
 	"github.com/Tuklus-Labs/aitop/internal/types"
 )
 
-// Server is one local model server found in /proc.
+// Server is one local model server found in the process list.
 type Server struct {
-	PID       int32
-	StartTime uint64
-	Kind      string // "llama" | "vllm"
-	Host      string
-	Port      int
+	PID         int32
+	StartTime   uint64
+	Kind        string // adapter selected by KindOf
+	Host        string
+	Port        int
+	MetricsPort int // dedicated TGI Prometheus listener when available
 }
 
-// Discover scans procRoot for llama-server and vLLM processes and reads
-// host/port from their argv. Defaults: llama 127.0.0.1:8080, vllm 127.0.0.1:8000.
+// Discover scans procRoot for supported model-server processes and reads
+// their HTTP endpoints from argv and readable per-process configuration.
 func Discover(procRoot string) []Server {
 	if procRoot == "" {
 		procRoot = "/proc"
@@ -69,14 +74,9 @@ func discoverProcesses(procs []types.Process) []Server {
 			// cannot know the endpoint or distinguish a server from a helper.
 			continue
 		}
-		host, port := HostPort(p.Cmdline, kind)
-		out = append(out, Server{
-			PID:       p.PID,
-			StartTime: p.StartTime,
-			Kind:      kind,
-			Host:      host,
-			Port:      port,
-		})
+		s := serverEndpoint(p.Cmdline, kind, nil)
+		s.PID, s.StartTime = p.PID, p.StartTime
+		out = append(out, s)
 	}
 	return out
 }
@@ -104,8 +104,12 @@ func discoverProcFS(procRoot string) []Server {
 		if kind == "" {
 			continue
 		}
-		host, port := HostPort(argv, kind)
-		s := Server{PID: int32(pid), Kind: kind, Host: host, Port: port}
+		var env map[string]string
+		if kind == "ollama" || kind == "tgi" {
+			env = readEnv(filepath.Join(procRoot, e.Name(), "environ"))
+		}
+		s := serverEndpoint(argv, kind, env)
+		s.PID = int32(pid)
 		if st, err := os.ReadFile(filepath.Join(procRoot, e.Name(), "stat")); err == nil {
 			if r := strings.LastIndexByte(string(st), ')'); r >= 0 {
 				f := strings.Fields(string(st)[r+1:])
@@ -119,51 +123,157 @@ func discoverProcFS(procRoot string) []Server {
 	return out
 }
 
-// KindOf recognizes a model server from argv: "llama", "vllm", or "".
+func readEnv(path string) map[string]string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	out := map[string]string{}
+	for _, entry := range strings.Split(string(raw), "\x00") {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// KindOf recognizes a model server from argv. Conflux's router parent is
+// deliberately excluded: it has a preset file, while its model child has the
+// actual --model and serves the llama.cpp-compatible telemetry endpoints.
 func KindOf(argv []string) string {
-	if len(argv) == 0 {
-		return ""
-	}
-	base := path.Base(argv[0])
-	switch {
-	case base == "llama-server":
+	switch name := classify.LocalBackend(argv); name {
+	case "llama-server", "local-brain":
 		return "llama"
-	case base == "vllm" || strings.HasPrefix(base, "vllm"):
-		return "vllm"
-	}
-	for _, a := range argv[1:] {
-		if path.Base(a) == "vllm" || strings.Contains(a, "vllm.entrypoints") {
-			return "vllm"
+	case "conflux":
+		if hasModelArg(argv) {
+			return name
 		}
-		if path.Base(a) == "llama-server" {
-			return "llama"
-		}
+	case "vllm", "ollama", "sglang", "tgi", "localai":
+		return name
+	case "llamafile", "llama-swap", "koboldcpp", "trtllm-serve", "tritonserver", "ovms", "tabbyapi":
+		return "openai"
 	}
 	return ""
+}
+
+func hasModelArg(argv []string) bool {
+	for _, a := range argv[1:] {
+		if a == "-m" || a == "--model" || strings.HasPrefix(a, "--model=") {
+			return true
+		}
+	}
+	return false
 }
 
 // HostPort reads --host/--port (also --host=x, --port=N). A wildcard bind
 // is probed on loopback.
 func HostPort(argv []string, kind string) (string, int) {
+	s := serverEndpoint(argv, kind, nil)
+	return s.Host, s.Port
+}
+
+func validPort(value string, fallback int) int {
+	n, err := strconv.ParseUint(value, 10, 16)
+	if err != nil || n == 0 {
+		return fallback
+	}
+	return int(n)
+}
+
+func serverEndpoint(argv []string, kind string, env map[string]string) Server {
+	var metricsPort int
 	host := "127.0.0.1"
 	port := 8080
-	if kind == "vllm" {
+	switch kind {
+	case "vllm", "openai":
 		port = 8000
+	case "ollama":
+		port = 11434
+	case "sglang":
+		port = 30000
+	case "tgi":
+		host = env["HOSTNAME"]
+		port = validPort(env["PORT"], 3000)
+		metricsPort = validPort(env["PROMETHEUS_PORT"], 9000)
 	}
-	for i, a := range argv {
-		switch {
-		case a == "--host" && i+1 < len(argv):
-			host = argv[i+1]
-		case strings.HasPrefix(a, "--host="):
-			host = strings.TrimPrefix(a, "--host=")
-		case a == "--port" && i+1 < len(argv):
-			port, _ = strconv.Atoi(argv[i+1])
-		case strings.HasPrefix(a, "--port="):
-			port, _ = strconv.Atoi(strings.TrimPrefix(a, "--port="))
+	if kind == "openai" && len(argv) > 0 {
+		switch path.Base(argv[0]) {
+		case "llamafile", "llama-swap":
+			port = 8080
+		case "koboldcpp":
+			port = 5001
 		}
+	}
+	for i := 0; i < len(argv); i++ {
+		key, value, inline := strings.Cut(argv[i], "=")
+		switch key {
+		case "--host", "--port", "--address":
+		case "--hostname", "-p", "--prometheus-port":
+			if kind != "tgi" {
+				continue
+			}
+		default:
+			continue
+		}
+		if !inline {
+			i++
+			if i >= len(argv) {
+				break
+			}
+			value = argv[i]
+		}
+		switch key {
+		case "--host", "--hostname":
+			host = value
+		case "--port", "-p":
+			port = validPort(value, port)
+		case "--address":
+			host, port = parseEndpoint(value, host, port)
+		case "--prometheus-port":
+			metricsPort = validPort(value, metricsPort)
+		}
+	}
+	if kind == "ollama" && env["OLLAMA_HOST"] != "" {
+		host, port = parseEndpoint(env["OLLAMA_HOST"], host, port)
+	}
+	if kind == "tgi" && net.ParseIP(host) == nil {
+		// TGI falls back to a wildcard bind for non-IP hostnames.
+		host = "127.0.0.1"
+	}
+	if kind == "tgi" && host == "::" {
+		host = "::1"
 	}
 	if host == "0.0.0.0" || host == "::" || host == "" || host == "*" {
 		host = "127.0.0.1"
+	}
+	return Server{Kind: kind, Host: host, Port: port, MetricsPort: metricsPort}
+}
+
+func (s Server) baseURL(port int) string {
+	return "http://" + net.JoinHostPort(s.Host, strconv.Itoa(port))
+}
+
+func parseEndpoint(raw, fallbackHost string, fallbackPort int) (string, int) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fallbackHost, fallbackPort
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fallbackHost, fallbackPort
+	}
+	host := u.Hostname()
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "*" {
+		host = "127.0.0.1"
+	}
+	port := fallbackPort
+	if u.Port() != "" {
+		if p, err := strconv.Atoi(u.Port()); err == nil && p > 0 {
+			port = p
+		}
 	}
 	return host, port
 }
@@ -314,10 +424,10 @@ func (p *Poller) Poll(ctx context.Context) {
 }
 
 func (p *Poller) probe(ctx context.Context, s Server, now time.Time) ([]types.Overlay, bool) {
-	base := "http://" + s.Host + ":" + strconv.Itoa(s.Port)
+	base := s.baseURL(s.Port)
 	ov := types.Overlay{PID: s.PID, StartTime: s.StartTime, Runtime: types.RuntimeLocal}
 	switch s.Kind {
-	case "llama":
+	case "llama", "conflux":
 		return p.probeLlama(ctx, base, s, ov, now)
 	case "vllm":
 		o, ok := p.probeVLLM(ctx, base, s, ov)
@@ -325,6 +435,14 @@ func (p *Poller) probe(ctx context.Context, s Server, now time.Time) ([]types.Ov
 			return nil, false
 		}
 		return []types.Overlay{o}, true
+	case "sglang":
+		return p.probeSGLang(ctx, base, s, ov, now)
+	case "tgi":
+		return p.probeTGI(ctx, base, s, ov, now)
+	case "ollama":
+		return p.probeOllama(ctx, base, ov)
+	case "localai", "openai":
+		return p.probeOpenAI(ctx, base, s, ov)
 	}
 	return nil, false
 }
@@ -391,7 +509,9 @@ func (p *Poller) probeLlama(ctx context.Context, base string, s Server, ov types
 				st.title += " · " + pr.ModelFtype
 			}
 			if pr.BuildInfo != "" {
-				st.title += " · llama.cpp " + pr.BuildInfo
+				st.title += " · " + kindLabel(s.Kind) + " " + pr.BuildInfo
+			} else {
+				st.title += " · " + kindLabel(s.Kind)
 			}
 			st.metricsOK = pr.EndpointMetrics
 			st.checked = time.Now()
@@ -468,6 +588,13 @@ func (p *Poller) probeLlama(ctx context.Context, base string, s Server, ov types
 				Output: int64(m["llamacpp:tokens_predicted_total"]),
 				Known:  true,
 			}
+			if busy > 0 {
+				if rate, has := m["llamacpp:predicted_tokens_seconds"]; has && rate > 0 {
+					ov.TokPerSec = &rate
+				} else if rate := p.tokPerSec(s.PID, -1, int64(m["llamacpp:tokens_predicted_total"]), now); rate != nil {
+					ov.TokPerSec = rate
+				}
+			}
 		}
 	}
 	return append([]types.Overlay{ov}, children...), true
@@ -514,8 +641,10 @@ func (p *Poller) dropDecode(live map[int32]struct{}) {
 
 type vllmModels struct {
 	Data []struct {
-		ID          string `json:"id"`
-		MaxModelLen int64  `json:"max_model_len"`
+		ID               string `json:"id"`
+		MaxModelLen      int64  `json:"max_model_len"`
+		ContextLength    int64  `json:"context_length"`
+		MaxContextLength int64  `json:"max_context_length"`
 	} `json:"data"`
 }
 
@@ -525,15 +654,12 @@ func (p *Poller) probeVLLM(ctx context.Context, base string, s Server, ov types.
 		var vm vllmModels
 		if p.getJSON(ctx, base+"/v1/models", &vm) && len(vm.Data) > 0 {
 			st.model = vm.Data[0].ID
-			st.window = vm.Data[0].MaxModelLen
+			st.window = modelWindow(vm)
 			st.checked = time.Now()
 			p.setStatic(s, st)
 		}
 	}
 	m, ok := p.metrics(ctx, base+"/metrics")
-	if !ok {
-		return ov, false
-	}
 	ov.Model = st.model
 	if st.model != "" {
 		ov.Title = "vLLM · " + st.model
@@ -541,6 +667,12 @@ func (p *Poller) probeVLLM(ctx context.Context, base string, s Server, ov types.
 	if st.window > 0 {
 		w := st.window
 		ov.ContextWindow = &w
+	}
+	if !ok {
+		if st.model == "" {
+			return ov, false
+		}
+		return ov, true
 	}
 	if fill, has := m["vllm:gpu_cache_usage_perc"]; has {
 		f := fill
@@ -557,6 +689,9 @@ func (p *Poller) probeVLLM(ctx context.Context, base string, s Server, ov types.
 	out, hasOut := m["vllm:generation_tokens_total"]
 	if hasIn || hasOut {
 		ov.Usage = types.Usage{Input: int64(in), Output: int64(out), Known: true}
+	}
+	if rate, has := m["vllm:avg_generation_throughput_toks_per_s"]; has && rate > 0 {
+		ov.TokPerSec = &rate
 	}
 	return ov, true
 }

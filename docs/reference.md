@@ -49,7 +49,7 @@ These are table-view controls unless noted otherwise.
 | `/`, then text | Filter. `Esc` clears the filter. |
 | `s`, then `c`, `r`, `t`, `a`, `n`, `$` | Sort by CPU, RSS, tokens, age, name, or cost. Repeat the sort key to reverse. |
 | `R` | Reverse the current sort order. |
-| `d` | Toggle finished subagents. |
+| `d` | Show or hide inactive entries in either view. |
 | `1`, `2`, `Tab` | Table, graph, or toggle between them. |
 | `f` | Fork a new session with a context capsule, in a Git worktree. For local models on Linux, clone one instance. |
 | `c` | Clone a session through its runtime CLI. For local models on Linux, clone one instance. |
@@ -109,13 +109,14 @@ supply a chosen name. Detecting a runtime does not identify its operator.
   or missing usage remain absent. Claude transcript usage is deduplicated by
   message ID and read incrementally; Codex supplies cumulative totals. Grok has
   no lifetime totals for this calculation.
-- **T/S:** the change in a llama-server slot's decoded-token count divided by the
-  elapsed time between polls. Rates appear on active slot rows, after the first
-  sample. Idle slots, the parent server row, and runtimes without a rate collector
-  show an unknown value. Expand the local server to see its slots. The T/S column
-  remains visible at supported terminal widths of 80 columns and above; context
-  and metadata columns give way first. Fresh one-shot JSON and screenshot commands
-  take only one telemetry sample, so their T/S value is unavailable.
+- **T/S** shows output tokens per second. Claude and Codex pool up to ten
+  completed calls with recorded timing, dividing total output by total call
+  duration. This includes provider queueing and prompt processing. Idle rows
+  retain their recent rate. Hermes uses the latency logged for each call on the
+  displayed session and model. For local inference, the rate comes from the
+  server's throughput metric or from changes in a token counter. Expand a
+  llama.cpp server to see individual active slots. A rate derived from counter
+  changes needs two samples. The column is visible at 80 columns and above.
 - **STAT:** a runtime's recorded state when present. Process activity can promote
   a row to busy (CPU at least 8% or a runnable state); a quiet sample does not
   by itself override a runtime's busy or error state.
@@ -134,14 +135,23 @@ bind address is used as recorded, so polling is not necessarily limited to
 
 | Server | Endpoints and fields |
 | --- | --- |
-| llama-server | `/slots`: token occupancy, context windows, processing state, requests in flight. `/props`: model alias and configuration. `/metrics`: available lifetime prompt/generation counters. |
+| llama.cpp / Conflux model processes | `/slots`: token occupancy, context windows, processing state, requests in flight. `/props`: model alias and configuration. `/metrics`: available lifetime prompt/generation counters. |
 | vLLM | `/metrics`: request activity, KV-cache fill, prompt/generation counters. `/v1/models`: model ID and context window when exposed. |
+| SGLang | `/metrics` supplies running requests, token-pool use, counters, and throughput. Model metadata comes from `/v1/models`, `/get_model_info`, and `/get_server_info` when available. |
+| Hugging Face TGI | `/info` supplies model and context limits. `/metrics` supplies current batch size and cumulative token counts where available. |
+| Ollama | `/api/ps` supplies loaded model names, allocated context for a single loaded model, and VRAM. On Linux, aitop reads `OLLAMA_HOST` from the server process when available. |
+| Other recognized servers | `/v1/models` supplies the advertised model ID and optional context window on compatible endpoints. |
+
+TGI's native launcher defaults to API port 3000 and Prometheus port 9000.
+aitop reads the launch flags and, on Linux, their per-process environment
+settings. It can collect metrics from either the router or the dedicated
+listener. [TGI launcher options](https://huggingface.co/docs/text-generation-inference/main/reference/launcher#hostname)
 
 llama-server lifetime metrics require its metrics endpoint to be enabled, normally
 with `--metrics`. Fields stay unknown until an endpoint yields data. If a later
 poll fails, the previous reading can be retained while the process remains
-present. Ollama processes are recognized, but this poller has no Ollama token
-collector.
+present. Ollama reports the loaded models and their allocation even while idle.
+Its process-list endpoint supplies no token counters.
 
 ## Data sources
 
@@ -149,16 +159,18 @@ Default runtime homes are under the user running aitop:
 
 | Runtime | Sources |
 | --- | --- |
-| Claude | `~/.claude/sessions/<pid>.json`; project transcripts; subagent `.meta.json` files and transcript paths. |
-| Codex | `~/.codex/sessions/<year>/<month>/<day>/rollout-*.jsonl`; live file descriptors on Linux or a bounded `lsof` call on macOS. |
+| Claude | `~/.claude/sessions/<pid>.json`; project transcripts; subagent `.meta.json` files and transcript paths. On Linux, aitop also checks `CLAUDE_CONFIG_DIR` from each live Claude process. |
+| Codex | `~/.codex/sessions/<year>/<month>/<day>/rollout-*.jsonl`; live file descriptors on Linux or a bounded `lsof` call on macOS. When one process holds several rollouts, the latest readable one takes priority. |
 | Grok | `~/.grok/active_sessions.json`; session `summary.json`, `signals.json`, and subagent metadata. |
+| Hermes | On Linux, `gateway_state.json` and `logs/agent.log` under the process’s Hermes home, including logs for served profiles. |
 | Local units | Linux systemd unit descriptions and supported inactive service definitions. |
 | Heartbeats and forks | Optional files in the runtime directory, described below. |
 
 These collectors follow the formats the runtimes actually write. A runtime update,
 missing sidecar, unreadable file, or inaccessible process may reduce the available
-metadata without removing the process row. Hermes has process recognition but no
-dedicated session or token collector.
+metadata without removing the process row. A Hermes gateway can serve several
+sessions. Its row stays on one while it is making calls and switches to a more
+recent session after a minute of inactivity.
 
 ### Optional heartbeats
 
@@ -199,7 +211,11 @@ Claude parentage comes from the parent session directory and, for nested agents,
 parent-side subagent metadata. An OS parent PID alone does not establish a
 recorded agent spawn relationship.
 
-In the graph pane, roots have no incoming spawn/launch edge. A node is drawn once;
+The graph opens in live view. Exited nodes and filtered processes are hidden,
+and a visible child of a hidden parent appears as a root. Press `d` to include
+inactive nodes. JSON snapshots include the full graph.
+
+In the graph pane, roots have no visible incoming spawn/launch edge. A node is drawn once;
 a second reference is marked with `↩`. A `✝` marks an exited node kept temporarily
 as a ghost. A trailing `?` marks partial evidence. Dimmed state text marks a stale
 claim. The border reports node, edge, and gap counts and a topology revision.
@@ -294,7 +310,9 @@ The UI reads immutable snapshots produced by separate workers:
 
 1. **Process sampling and paint:** 100 ms by default. Linux reads `/proc`;
    macOS uses libproc, sysctl, and Mach. Candidate processes get the extra argv,
-   executable, and working-directory reads needed for classification.
+   executable, and working-directory reads needed for classification. On Linux,
+   live process stats are sampled every tick. The walker refreshes cached
+   details after one second or sooner when it detects an exec.
 2. **Session overlays:** roughly once per second. Reads runtime files, heartbeat
    records, fork sidecars, and unit descriptions. Transcript parsing is cached
    and kept out of the process sampling loop.

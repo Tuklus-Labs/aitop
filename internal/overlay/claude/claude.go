@@ -6,11 +6,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Tuklus-Labs/aitop/internal/callrate"
 	"github.com/Tuklus-Labs/aitop/internal/join"
 	"github.com/Tuklus-Labs/aitop/internal/types"
 )
@@ -58,6 +60,8 @@ type transcript struct {
 	branch    string
 	effort    string
 	usage     types.Usage // lifetime, deduped by message id
+	rate      float64     // output tokens per second over the recent calls
+	hasRate   bool
 }
 
 // lifetime is the incremental state behind transcript.usage: how many bytes
@@ -65,10 +69,82 @@ type transcript struct {
 // Claude Code writes one line per content block with the SAME message id and
 // the SAME usage on each, so counting lines would multiply a turn by its
 // block count.
+//
+// reqs and calls are the state behind transcript.rate. The CLI writes an
+// "api-request" record when a request leaves and stamps every line of the
+// reply with that record's id (requestRef), so a call's wall time is read
+// from the file, never inferred from neighbouring records.
 type lifetime struct {
 	offset int64
 	seen   map[string]struct{}
 	usage  types.Usage
+	reqs   map[string]time.Time // api-request id -> when it left, until a reply claims it
+	calls  []reply              // newest last, at most callrate.Window
+}
+
+// reply is one assistant message as a timed call.
+type reply struct {
+	id string
+	callrate.Call
+}
+
+// maxOpenReqs bounds reqs. A request whose reply never reaches the transcript
+// (a title or compaction query) would otherwise sit there for the session.
+const maxOpenReqs = 64
+
+func (l *lifetime) noteRequest(id string, at time.Time) {
+	if l.reqs == nil {
+		l.reqs = map[string]time.Time{}
+	}
+	l.reqs[id] = at
+	for len(l.reqs) > maxOpenReqs {
+		var oldest string
+		for k, v := range l.reqs {
+			if oldest == "" || v.Before(l.reqs[oldest]) {
+				oldest = k
+			}
+		}
+		delete(l.reqs, oldest)
+	}
+}
+
+// noteReply records one line of an assistant message. The first line opens
+// the call at its request's send time; later lines (one per content block)
+// move the end to the last block and keep the largest output count seen.
+// A reply with no recorded request has no known start and is not a call.
+func (l *lifetime) noteReply(id, ref string, at time.Time, output int64) {
+	for i := len(l.calls) - 1; i >= 0; i-- {
+		if l.calls[i].id != id {
+			continue
+		}
+		if at.After(l.calls[i].End) {
+			l.calls[i].End = at
+		}
+		if output > l.calls[i].Output {
+			l.calls[i].Output = output
+		}
+		return
+	}
+	start, ok := l.reqs[ref]
+	if !ok {
+		return
+	}
+	delete(l.reqs, ref)
+	l.calls = append(l.calls, reply{id: id, Call: callrate.Call{Start: start, End: at, Output: output}})
+	if over := len(l.calls) - callrate.Window; over > 0 {
+		l.calls = append(l.calls[:0], l.calls[over:]...)
+	}
+}
+
+func (l *lifetime) rate() (float64, bool) {
+	calls := make([]callrate.Call, len(l.calls))
+	for i, r := range l.calls {
+		calls[i] = r.Call
+	}
+	if v := callrate.Pooled(calls); v != nil {
+		return *v, true
+	}
+	return 0, false
 }
 
 type cacheEntry struct {
@@ -95,13 +171,29 @@ type Collector struct {
 	cache  map[string]cacheEntry
 	openFn func(string) (transcriptFile, error)
 	statFn func(string) (os.FileInfo, error)
+
+	// homes is the config directory of each live claude process, never empty:
+	// a process with none of its own is recorded under the default home.
+	// procRoot is the /proc it was read from; another root starts it over.
+	homes    map[procKey]string
+	procRoot string
+	envFn    func(string) ([]byte, error)
+}
+
+// procKey names one process: a pid, and the start time that tells it from the
+// next process to get that pid.
+type procKey struct {
+	pid   int32
+	start uint64
 }
 
 func New() *Collector {
 	return &Collector{
 		cache:  map[string]cacheEntry{},
+		homes:  map[procKey]string{},
 		openFn: openOS,
 		statFn: os.Stat,
+		envFn:  os.ReadFile,
 	}
 }
 
@@ -121,6 +213,162 @@ var shared = New()
 func Collect(claudeHome string) ([]types.Overlay, error) { return shared.Collect(claudeHome) }
 
 func (c *Collector) Collect(claudeHome string) ([]types.Overlay, error) {
+	return c.CollectHomes([]string{claudeHome})
+}
+
+// CollectHomes is Collect over several config directories as one refresh.
+//
+// The transcript cache is swept once, against every directory together: a
+// sweep per directory would throw away the others' parses and counted calls
+// on every refresh. When a directory cannot be read its sessions are not
+// known to be gone, so nothing is swept on that refresh; a transient error
+// must not cost every transcript a re-read from the first byte. A directory
+// that cannot be read costs its own sessions and nothing else, and the error
+// is returned only when no directory gave any.
+//
+// A sidecar is believed only in its process's own directory. A session that
+// died without cleaning up leaves a sidecar behind, and its pid can later
+// belong to a process that keeps its sessions elsewhere; the stale file must
+// not answer for it. Where Homes has not seen the process, the sidecar stands.
+func CollectHomes(homes []string) ([]types.Overlay, error) { return shared.CollectHomes(homes) }
+
+func (c *Collector) CollectHomes(homes []string) ([]types.Overlay, error) {
+	c.mu.Lock()
+	owner := make(map[int32]string, len(c.homes))
+	for k, h := range c.homes {
+		owner[k.pid] = h
+	}
+	c.mu.Unlock()
+	live := map[string]bool{}
+	seen := map[string]bool{}
+	var out []types.Overlay
+	var firstErr error
+	for _, home := range homes {
+		if home == "" || seen[home] {
+			continue
+		}
+		seen[home] = true
+		ovs, err := c.collectHome(home, live)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		for _, ov := range ovs {
+			if h, known := owner[ov.PID]; known && h != home {
+				continue
+			}
+			out = append(out, ov)
+		}
+	}
+	if firstErr == nil {
+		c.sweep(live)
+	}
+	if len(out) == 0 {
+		return nil, firstErr
+	}
+	return out, nil
+}
+
+// Homes lists the config directories that live Claude Code processes use:
+// defaultHome first, then every CLAUDE_CONFIG_DIR a claude process was
+// started with. A CLI configured for another backend can keep its sessions
+// under its own directory, and a collector that reads one home never sees
+// them.
+//
+// A claude process is one whose comm is claude or that the classifier named
+// Claude (the versioned binary run directly has its version for a comm). No
+// other program's environment is opened. A process's environment is fixed
+// when it starts, so it is read once per process; one that cannot be read is
+// tried again next time. A directory that is the default home under another
+// name (a symlink to it) is the default home.
+func Homes(procRoot, defaultHome string, procs []types.Process) []string {
+	return shared.Homes(procRoot, defaultHome, procs)
+}
+
+func (c *Collector) Homes(procRoot, defaultHome string, procs []types.Process) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if procRoot != c.procRoot {
+		c.procRoot = procRoot
+		c.homes = map[procKey]string{}
+	}
+	realDefault := realDir(defaultHome)
+	alive := make(map[procKey]bool, len(c.homes))
+	extra := map[string]bool{}
+	for _, p := range procs {
+		if p.Comm != "claude" && p.Runtime != types.RuntimeClaude {
+			continue
+		}
+		key := procKey{pid: p.PID, start: p.StartTime}
+		home, known := c.homes[key]
+		if !known {
+			raw, err := c.envFn(filepath.Join(procRoot, strconv.Itoa(int(p.PID)), "environ"))
+			if err != nil {
+				continue
+			}
+			home = configDir(raw)
+			if home == "" || realDir(home) == realDefault {
+				home = defaultHome
+			}
+			c.homes[key] = home
+		}
+		alive[key] = true
+		if home != defaultHome {
+			extra[home] = true
+		}
+	}
+	for k := range c.homes {
+		if !alive[k] {
+			delete(c.homes, k)
+		}
+	}
+	out := make([]string, 0, len(extra)+1)
+	if defaultHome != "" {
+		out = append(out, defaultHome)
+	}
+	rest := make([]string, 0, len(extra))
+	for h := range extra {
+		rest = append(rest, h)
+	}
+	sort.Strings(rest)
+	return append(out, rest...)
+}
+
+// realDir is a directory with its symlinks resolved, or the path cleaned when
+// it cannot be resolved (it does not exist yet).
+func realDir(path string) string {
+	if path == "" {
+		return ""
+	}
+	if r, err := filepath.EvalSymlinks(path); err == nil {
+		return r
+	}
+	return filepath.Clean(path)
+}
+
+// configDir is the CLAUDE_CONFIG_DIR in a /proc/<pid>/environ block, cleaned.
+// Empty means the process uses the default home. A relative path is ignored:
+// it is relative to a directory this reader does not know.
+func configDir(environ []byte) string {
+	const name = "CLAUDE_CONFIG_DIR="
+	for _, kv := range bytes.Split(environ, []byte{0}) {
+		if !bytes.HasPrefix(kv, []byte(name)) {
+			continue
+		}
+		v := string(kv[len(name):])
+		if !filepath.IsAbs(v) {
+			return ""
+		}
+		return filepath.Clean(v)
+	}
+	return ""
+}
+
+// collectHome reads one config directory. Every transcript it uses is marked
+// in live, which the caller sweeps the cache against.
+func (c *Collector) collectHome(claudeHome string, live map[string]bool) ([]types.Overlay, error) {
 	dir := filepath.Join(claudeHome, "sessions")
 	ents, err := os.ReadDir(dir)
 	if err != nil {
@@ -129,7 +377,6 @@ func (c *Collector) Collect(claudeHome string) ([]types.Overlay, error) {
 		}
 		return nil, err
 	}
-	live := make(map[string]bool, len(ents))
 	var out []types.Overlay
 	for _, e := range ents {
 		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
@@ -169,7 +416,6 @@ func (c *Collector) Collect(claudeHome string) ([]types.Overlay, error) {
 		}
 		out = append(out, ov)
 	}
-	c.sweep(live)
 	return out, nil
 }
 
@@ -229,6 +475,7 @@ func (c *Collector) transcript(path string) (transcript, bool) {
 		t = t.mergeOnto(ent.res)
 	}
 	t.usage = life.usage
+	t.rate, t.hasRate = life.rate()
 	c.mu.Lock()
 	c.cache[path] = cacheEntry{size: size, mtime: mtime, res: t, life: life}
 	c.mu.Unlock()
@@ -323,7 +570,8 @@ func (c *Collector) parse(path string, prior lifetime) (transcript, lifetime, in
 	return t, life, size, st.ModTime(), nil
 }
 
-// countUsage folds assistant usage into lifetime totals, once per message id.
+// countUsage folds assistant usage into lifetime totals, once per message id,
+// and times each reply against the request record it names.
 func countUsage(data []byte, life *lifetime) {
 	for len(data) > 0 {
 		var line []byte
@@ -335,12 +583,15 @@ func countUsage(data []byte, life *lifetime) {
 		if len(line) == 0 || line[0] != '{' || len(line) > maxLine {
 			continue
 		}
-		if !bytes.Contains(line, []byte(`"assistant"`)) {
+		if !bytes.Contains(line, []byte(`"assistant"`)) && !bytes.Contains(line, []byte(`"api-request"`)) {
 			continue
 		}
 		var rec struct {
-			Type    string `json:"type"`
-			Message struct {
+			Type       string `json:"type"`
+			ID         string `json:"id"` // api-request records only
+			Timestamp  string `json:"timestamp"`
+			RequestRef string `json:"requestRef"`
+			Message    struct {
 				ID    string `json:"id"`
 				Model string `json:"model"`
 				Usage *struct {
@@ -351,13 +602,26 @@ func countUsage(data []byte, life *lifetime) {
 				} `json:"usage"`
 			} `json:"message"`
 		}
-		if json.Unmarshal(line, &rec) != nil || rec.Type != "assistant" || rec.Message.Usage == nil {
+		if json.Unmarshal(line, &rec) != nil {
+			continue
+		}
+		at, timed := parseStamp(rec.Timestamp)
+		if rec.Type == "api-request" {
+			if timed && rec.ID != "" {
+				life.noteRequest(rec.ID, at)
+			}
+			continue
+		}
+		if rec.Type != "assistant" || rec.Message.Usage == nil {
 			continue
 		}
 		if rec.Message.Model == "" || rec.Message.Model == syntheticModel {
 			continue
 		}
 		id := rec.Message.ID
+		if timed && id != "" && rec.RequestRef != "" {
+			life.noteReply(id, rec.RequestRef, at, rec.Message.Usage.Output)
+		}
 		if id != "" {
 			if _, dup := life.seen[id]; dup {
 				continue
@@ -478,6 +742,10 @@ func applyTranscript(ov *types.Overlay, t transcript) {
 	if t.usage.Known {
 		ov.Usage = t.usage
 	}
+	if t.hasRate {
+		r := t.rate
+		ov.TokPerSec = &r
+	}
 	// ContextWindow and CostUSD stay nil. No file here carries either, and a
 	// window guessed from a model name is a number we made up.
 }
@@ -492,6 +760,15 @@ func (c *Collector) sweep(live map[string]bool) {
 			delete(c.cache, p)
 		}
 	}
+}
+
+// parseStamp reads a record's ISO-8601 timestamp.
+func parseStamp(s string) (time.Time, bool) {
+	if s == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	return t, err == nil
 }
 
 func msTime(raw json.RawMessage) time.Time {

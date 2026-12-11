@@ -10,10 +10,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/Tuklus-Labs/aitop/internal/callrate"
 	"github.com/Tuklus-Labs/aitop/internal/join"
 	"github.com/Tuklus-Labs/aitop/internal/proc"
 	"github.com/Tuklus-Labs/aitop/internal/types"
@@ -22,46 +25,252 @@ import (
 const tailBytes = 256 * 1024
 const headBytes = 8192
 
+// maxHeadBytes caps how far the head read extends to finish the first record.
+const maxHeadBytes = 256 * 1024
+
+// rateState is what one rollout has shown of its recent model calls. A rollout
+// has no record of a request leaving, so the start of a call is the last
+// record after which Codex sends one: the turn opening (task_started, then
+// turn_context) or the token_count that closes the previous call's step, tool
+// output included. The end is the call's own token_usage_record. A usage
+// record with no such marker before it has no known start and is not a call.
+type rateState struct {
+	offset  int64     // bytes of the rollout already read for calls
+	pending time.Time // when the next request left; zero = not known
+	calls   []callrate.Call
+}
+
+// Collector keeps rate state between refreshes. The rollout tail is re-read
+// every tick, but a call is counted once, when its bytes first appear.
+type Collector struct {
+	mu    sync.Mutex
+	rates map[string]rateState
+}
+
+func New() *Collector { return &Collector{rates: map[string]rateState{}} }
+
+var shared = New()
+
 func Collect(home string, fds map[int32][]string) ([]types.Overlay, error) {
-	var out []types.Overlay
-	seen := map[string]bool{}
-	for pid, paths := range fds {
-		var rollout string
-		for _, p := range paths {
-			if strings.Contains(p, "rollout-") && strings.HasSuffix(p, ".jsonl") {
-				rollout = p
-				break
-			}
-		}
-		if rollout == "" {
-			continue
-		}
-		if seen[rollout] {
-			continue
-		}
-		seen[rollout] = true
-		ov, err := ParseRollout(rollout)
-		if err != nil {
-			continue
-		}
-		ov.PID = pid
-		if home != "" && !strings.HasPrefix(rollout, home) {
-			// still accept; live fds point at ~/.codex
-		}
-		out = append(out, ov)
+	return shared.Collect(home, fds)
+}
+
+// Collect holds the lock for the whole refresh. A tail is read and noted as one
+// step, so an older read is never noted after a newer one and mistaken for a
+// file that shrank.
+//
+// A rollout makes one row, and a process reads the newest rollout it holds
+// that no other row has taken. The process holding the fewest chooses first:
+// a CLI holding one thread keeps it, and an app holding that thread among
+// dozens falls to its next newest. Ties go to the lower pid. The order of fds
+// (a map) never decides which process gets a row.
+func (c *Collector) Collect(home string, fds map[int32][]string) ([]types.Overlay, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	type holder struct {
+		pid      int32
+		rollouts []string
 	}
+	var holders []holder
+	held := map[string]bool{}
+	for pid, paths := range fds {
+		rollouts := rolloutsNewestFirst(paths)
+		if len(rollouts) == 0 {
+			continue
+		}
+		for _, r := range rollouts {
+			held[r] = true
+		}
+		holders = append(holders, holder{pid: pid, rollouts: rollouts})
+	}
+	sort.Slice(holders, func(i, j int) bool {
+		if len(holders[i].rollouts) != len(holders[j].rollouts) {
+			return len(holders[i].rollouts) < len(holders[j].rollouts)
+		}
+		return holders[i].pid < holders[j].pid
+	})
+	var out []types.Overlay
+	taken := map[string]bool{}
+	for _, h := range holders {
+		for _, rollout := range h.rollouts {
+			if taken[rollout] {
+				continue
+			}
+			ov, head, tail, tailOff, err := parseRollout(rollout)
+			if err != nil {
+				// Unreadable: an older rollout that reads is still a row.
+				continue
+			}
+			taken[rollout] = true
+			ov.PID = h.pid
+			ov.TokPerSec = c.noteRead(rollout, head, tail, tailOff)
+			if home != "" && !strings.HasPrefix(rollout, home) {
+				// still accept; live fds point at ~/.codex
+			}
+			out = append(out, ov)
+			break
+		}
+	}
+	c.sweep(held)
 	return out, nil
 }
 
+// rolloutsNewestFirst lists the rollouts among a process's open files, the
+// one written last first. One process can hold many (the desktop app keeps
+// one per thread) and the row is the process, so it reads
+// the thread being written. The first fd is whichever thread opened first,
+// often one idle for hours. Equal times fall to the later name, which for
+// rollout files is the later session. A path that cannot be stat'ed is left
+// out: that is a file renamed or removed since the fds were listed.
+func rolloutsNewestFirst(paths []string) []string {
+	type cand struct {
+		path string
+		at   time.Time
+	}
+	var cands []cand
+	for _, p := range paths {
+		if !strings.Contains(p, "rollout-") || !strings.HasSuffix(p, ".jsonl") {
+			continue
+		}
+		st, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		cands = append(cands, cand{path: p, at: st.ModTime()})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if !cands[i].at.Equal(cands[j].at) {
+			return cands[i].at.After(cands[j].at)
+		}
+		return cands[i].path > cands[j].path
+	})
+	out := make([]string, 0, len(cands))
+	for i, c := range cands {
+		if i > 0 && c.path == cands[i-1].path {
+			continue // the same file open on two fds
+		}
+		out = append(out, c.path)
+	}
+	return out
+}
+
+// sweep drops rate state for rollouts no live process holds. State outlives
+// the row moving to another thread of the same process: when it moves back,
+// the calls already counted are still there. Caller holds c.mu.
+func (c *Collector) sweep(held map[string]bool) {
+	for p := range c.rates {
+		if !held[p] {
+			delete(c.rates, p)
+		}
+	}
+}
+
+// noteRead counts unseen calls in both bounded windows. Adjacent windows are
+// joined so a record split by the head boundary stays whole. Caller holds c.mu.
+func (c *Collector) noteRead(path string, head, tail []byte, tailOff int64) *float64 {
+	st := c.rates[path]
+	end := tailOff + int64(len(tail))
+	if st.offset > end {
+		st = rateState{} // the file shrank: a different rollout under this name
+	}
+	if tailOff == int64(len(head)) {
+		st.note(append(head, tail...), 0)
+	} else {
+		st.note(head, 0)
+		st.note(tail, tailOff)
+	}
+	c.rates[path] = st
+	return callrate.Pooled(st.calls)
+}
+
+func (st *rateState) note(data []byte, off int64) {
+	if st.offset >= off+int64(len(data)) {
+		return
+	}
+	from := st.offset
+	if from < off {
+		// First sight, or more was appended than one tail holds. Records were
+		// skipped, so a marker from before the gap cannot start a call after it.
+		// A window that opens mid-record needs no special case: the fragment
+		// cannot decode as a record, and scanCalls drops what it cannot decode.
+		st.pending = time.Time{}
+		from = off
+	}
+	fresh := data[from-off:]
+	// Only complete lines count; a torn final line waits for the next tick.
+	if last := bytes.LastIndexByte(fresh, '\n'); last >= 0 {
+		scanCalls(fresh[:last+1], st)
+		st.offset = from + int64(last+1)
+	} else {
+		st.offset = from
+	}
+}
+
+func scanCalls(data []byte, st *rateState) {
+	for len(data) > 0 {
+		var line []byte
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			line, data = data[:i], data[i+1:]
+		} else {
+			line, data = data, nil
+		}
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var rec struct {
+			Timestamp string `json:"timestamp"`
+			Type      string `json:"type"`
+			Payload   struct {
+				Type  string `json:"type"`
+				Usage *struct {
+					Output *int64 `json:"output_tokens"`
+				} `json:"usage"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(line, &rec) != nil {
+			// A record that cannot be read hides what it was. If it was this
+			// call's usage record, the marker before it belongs to a call that
+			// is now lost, and must not start the next one.
+			st.pending = time.Time{}
+			continue
+		}
+		at, err := time.Parse(time.RFC3339Nano, rec.Timestamp)
+		if err != nil {
+			if rec.Type == "token_usage_record" {
+				st.pending = time.Time{}
+			}
+			continue
+		}
+		switch {
+		case rec.Type == "turn_context",
+			rec.Type == "event_msg" && (rec.Payload.Type == "task_started" || rec.Payload.Type == "token_count"):
+			st.pending = at
+		case rec.Type == "token_usage_record":
+			start := st.pending
+			st.pending = time.Time{}
+			if start.IsZero() || rec.Payload.Usage == nil || rec.Payload.Usage.Output == nil {
+				continue
+			}
+			st.calls = callrate.Push(st.calls, callrate.Call{Start: start, End: at, Output: *rec.Payload.Usage.Output})
+		}
+	}
+}
+
 func ParseRollout(path string) (types.Overlay, error) {
+	ov, _, _, _, err := parseRollout(path)
+	return ov, err
+}
+
+// parseRollout also returns the head, tail, and the tail's file offset.
+func parseRollout(path string) (types.Overlay, []byte, []byte, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return types.Overlay{}, err
+		return types.Overlay{}, nil, nil, 0, err
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return types.Overlay{}, err
+		return types.Overlay{}, nil, nil, 0, err
 	}
 	headN := int64(headBytes)
 	if st.Size() < headN {
@@ -69,11 +278,28 @@ func ParseRollout(path string) (types.Overlay, error) {
 	}
 	head := make([]byte, headN)
 	if _, err := io.ReadFull(f, head); err != nil && err != io.ErrUnexpectedEOF {
-		return types.Overlay{}, err
+		return types.Overlay{}, nil, nil, 0, err
 	}
+	// The first record names the session and where it runs, and it carries the
+	// base instructions: about 28 KiB from codex-cli 0.174, well past headBytes.
+	// A head that stops inside it yields no session and no project, so read on
+	// to the end of that record.
+	for bytes.IndexByte(head, '\n') < 0 && int64(len(head)) < st.Size() && len(head) < maxHeadBytes {
+		more := make([]byte, min(len(head), maxHeadBytes-len(head)))
+		n, err := io.ReadFull(f, more)
+		head = append(head, more[:n]...)
+		if i := bytes.IndexByte(head, '\n'); i >= 0 {
+			head = head[:i+1]
+		}
+		if err != nil {
+			break
+		}
+	}
+	headN = int64(len(head))
 	var tail []byte
+	off := headN
 	if st.Size() > headN {
-		off := st.Size() - tailBytes
+		off = st.Size() - tailBytes
 		if off < headN {
 			off = headN
 		}
@@ -81,12 +307,12 @@ func ParseRollout(path string) (types.Overlay, error) {
 			tail, _ = io.ReadAll(f)
 		}
 	}
-	ov := types.Overlay{Runtime: types.RuntimeCodex, SessionPath: path}
+	ov := types.Overlay{Runtime: types.RuntimeCodex, SessionPath: path, UpdatedAt: st.ModTime()}
 	scanJSONL(head, &ov)
 	if len(tail) > 0 {
 		scanJSONL(tail, &ov)
 	}
-	return ov, nil
+	return ov, head, tail, off, nil
 }
 
 func scanJSONL(chunk []byte, ov *types.Overlay) {
@@ -133,6 +359,17 @@ func scanJSONL(chunk []byte, ov *types.Overlay) {
 					ov.OverlayCWD = p.CWD
 					ov.Project = join.ProjectName(p.CWD)
 				}
+			}
+		case "token_usage_record":
+			// Every call names the model that served it. In a long thread the
+			// last turn_context can sit megabytes behind the tail; the calls
+			// do not. A record without the field leaves a known model alone.
+			var p struct {
+				Model string `json:"model"`
+			}
+			if json.Unmarshal(rec.Payload, &p) == nil && p.Model != "" {
+				ov.Model = p.Model
+				ov.ProvenName = seatName(p.Model)
 			}
 		case "event_msg":
 			var p struct {

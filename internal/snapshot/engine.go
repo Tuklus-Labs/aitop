@@ -14,6 +14,7 @@ import (
 	"github.com/Tuklus-Labs/aitop/internal/overlay/forks"
 	"github.com/Tuklus-Labs/aitop/internal/overlay/grok"
 	"github.com/Tuklus-Labs/aitop/internal/overlay/heartbeat"
+	"github.com/Tuklus-Labs/aitop/internal/overlay/hermes"
 	"github.com/Tuklus-Labs/aitop/internal/overlay/inference"
 	"github.com/Tuklus-Labs/aitop/internal/overlay/local"
 	"github.com/Tuklus-Labs/aitop/internal/price"
@@ -51,6 +52,7 @@ type Engine struct {
 	Interval      time.Duration
 	cpu           *proc.Tracker
 	host          *proc.Host
+	walker        *proc.Walker
 
 	snap      atomic.Pointer[Snapshot]
 	overlays  atomic.Value // []types.Overlay
@@ -74,13 +76,19 @@ func (e *Engine) collectOverlays() ([]types.Overlay, error) {
 		return e.Overlay()
 	}
 	var ovs []types.Overlay
+	// Some sessions are found through their process: a Claude seat's config
+	// directory, a Hermes gateway's home.
+	procs := e.liveProcs()
 	if e.GrokHome != "" {
 		if g, err := grok.Collect(e.GrokHome); err == nil {
 			ovs = append(ovs, g...)
 		}
 	}
 	if e.ClaudeHome != "" {
-		if c, err := claude.Collect(e.ClaudeHome); err == nil {
+		// Sessions live under the config directory their process was started
+		// with, which for a seat is not ClaudeHome.
+		homes := claude.Homes(e.ProcRoot, e.ClaudeHome, procs)
+		if c, err := claude.CollectHomes(homes); err == nil {
 			ovs = append(ovs, c...)
 		}
 	}
@@ -89,6 +97,7 @@ func (e *Engine) collectOverlays() ([]types.Overlay, error) {
 			ovs = append(ovs, x...)
 		}
 	}
+	ovs = append(ovs, hermes.Collect(e.ProcRoot, procs)...)
 	if e.HBDir != "" {
 		if h, err := heartbeat.Collect(e.HBDir, time.Now(), 5*time.Second); err == nil {
 			ovs = append(ovs, h...)
@@ -106,28 +115,65 @@ func (e *Engine) collectOverlays() ([]types.Overlay, error) {
 	return ovs, nil
 }
 
-func (e *Engine) tickProc() {
-	t0 := time.Now()
+// liveProcs is every process in the latest frame, children included. Before
+// the first frame there is none to read, so /proc is walked once and named
+// the way a frame's processes are: an agent whose comm says nothing (a
+// gateway running as python3) is still found on the first refresh.
+func (e *Engine) liveProcs() []types.Process {
+	s := e.snap.Load()
+	if s == nil {
+		procs, _ := proc.Walk(e.ProcRoot)
+		return classifyAll(procs)
+	}
+	var out []types.Process
+	var add func(rows []types.Row)
+	add = func(rows []types.Row) {
+		for _, r := range rows {
+			if r.Process.PID != 0 {
+				out = append(out, r.Process)
+			}
+			add(r.Children)
+		}
+	}
+	add(s.Rows)
+	return out
+}
+
+func (e *Engine) tickProc() { e.tickProcAt(time.Now()) }
+
+// classifyAll names every process: role, runtime and the hints the classifier
+// reads from its argv, cgroup and parent.
+func classifyAll(procs []types.Process) []types.Process {
+	byPID := make(map[int32]types.Process, len(procs))
+	for _, p := range procs {
+		byPID[p.PID] = p
+	}
+	classified := make([]types.Process, 0, len(procs))
+	for _, p := range procs {
+		r := classify.ClassifyCgroupParent(p, byPID[p.PPID], p.Cgroup)
+		p.Role, p.Runtime, p.CollapseKey, p.AgentRoot, p.NameHint, p.ModelHint, p.Tag = r.Role, r.Runtime, r.CollapseKey, r.AgentRoot, r.ProvenNameHint, r.ModelHint, r.Tag
+		classified = append(classified, p)
+	}
+	return classified
+}
+
+// tickProcAt is one proc tick stamped t0. The stamp is the CPU sample time
+// and the age of the walker's held process details.
+func (e *Engine) tickProcAt(t0 time.Time) {
 	if e.host == nil {
 		e.host = proc.NewHost(e.ProcRoot, proc.ClkTck())
 	}
 	if e.cpu == nil {
 		e.cpu = proc.NewTracker(proc.ClkTck())
 	}
-	procs, err := proc.Walk(e.ProcRoot)
+	if e.walker == nil {
+		e.walker = proc.NewWalker()
+	}
+	procs, err := e.walker.Walk(e.ProcRoot, t0)
 	if err != nil {
 		return
 	}
-	byPID := map[int32]types.Process{}
-	for _, p := range procs {
-		byPID[p.PID] = p
-	}
-	var classified []types.Process
-	for _, p := range procs {
-		r := classify.ClassifyCgroupParent(p, byPID[p.PPID], p.Cgroup)
-		p.Role, p.Runtime, p.CollapseKey, p.AgentRoot, p.NameHint, p.ModelHint, p.Tag = r.Role, r.Runtime, r.CollapseKey, r.AgentRoot, r.ProvenNameHint, r.ModelHint, r.Tag
-		classified = append(classified, p)
-	}
+	classified := classifyAll(procs)
 	classified = e.cpu.Apply(classified, t0)
 	classified, fold := rollup(classified)
 	var ovs []types.Overlay
