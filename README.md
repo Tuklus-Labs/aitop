@@ -10,7 +10,7 @@ metadata each runtime exposes. It runs on **Linux and macOS**, with a default
 - A sortable, filterable process table with session details and subagents.
 - A graph view of parent/child relationships recorded by supported runtimes.
 - Model, token, context, and estimated cost fields where the data is available.
-- Local inference activity from llama.cpp and vLLM servers.
+- Local model telemetry from llama.cpp, vLLM, Ollama, SGLang, and TGI.
 - JSON snapshots for scripts, plus optional runtime-specific control actions.
 
 Run it alongside your agents, as the same user. There is no separate service to
@@ -98,15 +98,20 @@ for every flag and diagnostic behavior.
 | CPU | Process CPU as a percentage of one core, sampled over a sliding window. It can exceed 100%. |
 | RSS | Resident host memory, including helpers folded into an agent's row. |
 | TOK / CTX | Reported token occupancy and context fill. A context window can come from the runtime or the price table; the detail pane shows the source. |
-| T/S | Live decoded tokens per second on active llama-server slot rows, calculated between polls. It stays visible down to the supported 80-column minimum. |
+| T/S | Output tokens per second. Agent rows use completed calls. Local servers use the throughput or token counters they expose. Visible at 80 columns and above. |
 | COST | An API list-price estimate based on recorded usage. Estimates have a `~` prefix and do not represent subscription billing. |
 | STAT | Runtime-reported state, supplemented by live process activity. |
 
 The first CPU sample has no previous measurement, so it is shown as `—`.
 Unknown tokens, context windows, and costs also remain `—`.
-T/S needs a previous sample of the same slot and an active current poll. Idle
-slots and runtimes without a rate collector show `—`; expand the local server row
-to see its slots.
+For Claude, Codex, and supported Hermes gateways, T/S includes the time spent
+waiting for the provider. It can stay visible after a call finishes. Expand an
+active llama.cpp server to see the live decode rate for each slot.
+
+The table and graph open on active work. An idle session with a known last
+update drops out after an hour unless it still has a heartbeat or a running
+child. Press `d` to include inactive sessions, offline units, and finished
+subagents. `--json` always includes the full inventory.
 
 ### Keyboard controls
 
@@ -118,7 +123,7 @@ to see its slots.
 | `/` | Filter by name, project, model, title, or status. |
 | `s`, then `c` / `r` / `t` / `a` / `n` / `$` | Sort by CPU, RSS, tokens, age, name, or cost. |
 | `1` / `2` / `Tab` | Switch between table and graph. |
-| `d` | Show finished subagents. |
+| `d` | Toggle inactive entries in the table and graph. |
 | `q` / `Ctrl+C` | Quit. |
 
 The table also has fork, clone, message, and stop actions. **`k` is the confirmed
@@ -134,10 +139,12 @@ control features.
 | Claude Code | Processes, session sidecars, transcript usage, and recorded subagent relationships. Includes CLI sessions launched by the desktop app when those files are present. |
 | Codex | Processes and rollout metadata, usage, and recorded parent thread IDs. Per-thread liveness has [known limits](docs/reference.md#graph-limits). |
 | Grok Build | Processes, active-session records, summaries, signals, and subagent metadata. |
-| Hermes | Agent processes and resource usage. There is no dedicated Hermes session/token collector. |
-| llama.cpp `llama-server` | Process resources, model identity, slot activity, context use, and available metrics. |
+| Hermes | Gateway session, model, latest prompt tokens, and recent call rate on Linux when gateway state and logs are readable. |
+| llama.cpp / Conflux | Process resources, model identity, slot activity, context use, and available metrics. |
 | vLLM | Process resources, model identity, request activity, KV-cache fill, and available metrics. |
-| Ollama | The `ollama serve` process and resource usage. No token or context endpoint collector. |
+| SGLang / Hugging Face TGI | Model and context metadata, plus activity and token metrics exposed by the server. |
+| Other recognized model servers | Model ID and context window when the server exposes them at `/v1/models`. |
+| Ollama | Loaded models, allocated context for a single loaded model, and VRAM from `/api/ps`. |
 
 Recognized desktop apps and their helper processes are also accounted for.
 The classifier includes integrations for Forge and Parlor; optional heartbeat
@@ -153,7 +160,8 @@ A process row can be useful even when the richer session fields are unavailable.
 | Process and host metrics | `/proc` | Native libproc / Mach / sysctl |
 | Table, graph, JSON, themes | Yes | Yes |
 | Session metadata | When readable | When readable; Codex PID matching uses `lsof` |
-| llama.cpp / vLLM HTTP telemetry | Yes | Yes |
+| Local model HTTP telemetry | Yes | Yes |
+| Per-process Claude config directories and Hermes gateway log discovery | Yes | Default Claude directory only |
 | Local systemd service roster and management | Available | Unsupported |
 
 Local inference telemetry uses HTTP requests to the server endpoints discovered

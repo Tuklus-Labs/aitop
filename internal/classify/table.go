@@ -69,20 +69,13 @@ func ClassifyCgroupParent(p, parent types.Process, cgroup string) Result {
 	// recognizer that matches nothing costs nothing, and they double as the
 	// worked example for adding your own. A local backend is anything holding
 	// VRAM that you would rather see on the board than hunt for in btop.
-	if comm == "ollama" && proc.ArgvContains(argv, "serve") {
-		return local("ollama", "", cgroup)
-	}
 	if proc.ArgvContains(argv, "hermes-agent/venv") && proc.ArgvContains(argv, "/Projects/talaria/") {
 		return local("talaria", "", cgroup)
 	}
 	if proc.ArgvContains(argv, "aegis-model-proxy.py") {
 		return local("model-proxy", "", cgroup)
 	}
-	if comm == "llama-server" || comm == "local-brain" || strings.HasPrefix(comm, "vllm") || isVLLM(argv) {
-		name := comm
-		if isVLLM(argv) {
-			name = "vllm"
-		}
+	if name := localBackendName(comm, argv); name != "" {
 		return local(name, modelArg(argv), cgroup)
 	}
 	if comm == "forgejo" || comm == "forgejo-runner" || strings.Contains(exe, "/usr/bin/forgejo") {
@@ -125,10 +118,9 @@ func ClassifyCgroupParent(p, parent types.Process, cgroup string) Result {
 		return Result{Role: types.RoleMonitor, CollapseKey: "charon"}
 	}
 
-	// Runtime only. Which agent is driving a hermes process is not written
-	// anywhere this can read, so the row carries its comm until a heartbeat
-	// or a unit Description says otherwise -- the same bar every claude
-	// process is held to.
+	if (comm == "sh" || comm == "bash") && len(argv) > 1 && strings.HasSuffix(argv[1], "/hermes_cli/process_supervisor.sh") {
+		return Result{Role: types.RoleIgnore}
+	}
 	if isHermesAgent(argv, exe, comm) {
 		return Result{Role: types.RolePrimary, Runtime: types.RuntimeHermes, AgentRoot: true}
 	}
@@ -155,8 +147,8 @@ func ClassifyCgroupParent(p, parent types.Process, cgroup string) Result {
 		return Result{Role: types.RolePrimary, Runtime: types.RuntimeGrok, AgentRoot: true, ProvenNameHint: "Grok"}
 	}
 
-	if comm == "codex" && proc.ArgvContains(argv, "exec") {
-		return Result{Role: types.RolePrimary, Runtime: types.RuntimeCodex, CollapseKey: "codex-cli:" + itoa(p.PID), AgentRoot: true}
+	if comm == "codex" && (parent.Comm == "ChatGPT" || parent.Comm == "codex") && isCodexExecServer(argv) {
+		return Result{Role: types.RoleIgnore}
 	}
 	if comm == "codex" {
 		return Result{Role: types.RolePrimary, Runtime: types.RuntimeCodex, CollapseKey: "codex-cli:" + itoa(p.PID), AgentRoot: true}
@@ -188,17 +180,91 @@ func local(name, model, cgroup string) Result {
 	}
 }
 
-// isVLLM: `vllm serve ...` via the console script, or `python -m vllm.entrypoints...`.
-func isVLLM(argv []string) bool {
-	for i, a := range argv {
-		if path.Base(a) == "vllm" && i+1 < len(argv) && argv[i+1] == "serve" {
-			return true
-		}
-		if strings.Contains(a, "vllm.entrypoints") {
-			return true
-		}
+// LocalBackend recognizes a backend executable, Python console script, or
+// Python -m target. Ordinary arguments never identify the process itself.
+func LocalBackend(argv []string) string {
+	if len(argv) == 0 {
+		return ""
 	}
-	return false
+	name := path.Base(argv[0])
+	if strings.HasPrefix(strings.ToLower(name), "python") {
+		argv = argv[1:]
+		for len(argv) > 0 {
+			switch argv[0] {
+			case "-m":
+				if len(argv) < 2 {
+					return ""
+				}
+				module := argv[1]
+				switch {
+				case strings.HasPrefix(module, "vllm.entrypoints."):
+					return "vllm"
+				case module == "sglang.launch_server" || strings.HasPrefix(module, "sglang.entrypoints."):
+					return "sglang"
+				case module == "tabbyapi" || strings.HasPrefix(module, "tabbyapi."):
+					return "tabbyapi"
+				}
+				return ""
+			case "-c":
+				return ""
+			case "-W", "-X":
+				if len(argv) < 2 {
+					return ""
+				}
+				argv = argv[2:]
+			case "--":
+				return localBackendCommand(argv[1:])
+			default:
+				if !strings.HasPrefix(argv[0], "-") {
+					return localBackendCommand(argv)
+				}
+				argv = argv[1:]
+			}
+		}
+		return ""
+	}
+	return localBackendCommand(argv)
+}
+
+func localBackendCommand(argv []string) string {
+	if len(argv) == 0 {
+		return ""
+	}
+	if path.Base(argv[0]) == "ollama" {
+		if len(argv) > 1 && argv[1] == "serve" {
+			return "ollama"
+		}
+		return ""
+	}
+	return localBackendExecutable(argv[0])
+}
+
+func localBackendExecutable(exe string) string {
+	name := path.Base(exe)
+	switch {
+	case name == "llama-server" || name == "local-brain" || name == "llamafile" ||
+		name == "llama-swap" || name == "koboldcpp" || name == "sglang" ||
+		name == "trtllm-serve" || name == "tritonserver" || name == "ovms":
+		return name
+	case strings.HasPrefix(name, "conflux"):
+		return "conflux"
+	case strings.HasPrefix(name, "vllm"):
+		return "vllm"
+	case strings.HasPrefix(name, "text-generation-"):
+		return "tgi"
+	case name == "local-ai":
+		return "localai"
+	case name == "tabbyapi" || name == "tabbyapi.py" || strings.Contains(strings.ToLower(exe), "/tabbyapi/"):
+		return "tabbyapi"
+	}
+	return ""
+}
+
+func localBackendName(comm string, argv []string) string {
+	if name := LocalBackend(argv); name != "" {
+		return name
+	}
+	return localBackendExecutable(comm)
 }
 
 // unitName returns "foo" when the cgroup's final path component is
@@ -232,7 +298,7 @@ func modelArg(argv []string) string {
 		switch {
 		case a == "-m" && i+1 < len(argv) && !strings.HasPrefix(path.Base(argv[0]), "python"):
 			return modelBase(argv[i+1]) // llama-server -m; python -m is a module, not a model
-		case (a == "--model" || a == "--model-path") && i+1 < len(argv):
+		case (a == "--model" || a == "--model-path" || a == "--model-id") && i+1 < len(argv):
 			return modelBase(argv[i+1])
 		case strings.HasPrefix(a, "--model="):
 			return modelBase(strings.TrimPrefix(a, "--model="))
@@ -249,8 +315,25 @@ func modelBase(p string) string {
 	return b
 }
 
+// Desktop launches exec-server directly, sometimes preceded by config overrides.
+func isCodexExecServer(argv []string) bool {
+	for i := 1; i < len(argv); i++ {
+		switch argv[i] {
+		case "-c", "--config":
+			i++
+		case "exec-server":
+			return true
+		default:
+			if !strings.HasPrefix(argv[i], "--config=") {
+				return false
+			}
+		}
+	}
+	return false
+}
+
 func hasChatGPTType(argv []string) bool {
-	for _, k := range []string{"renderer", "gpu-process", "zygote", "utility"} {
+	for _, k := range []string{"renderer", "gpu-process", "zygote", "utility", "broker"} {
 		if proc.HasTypeFlag(argv, k) {
 			return true
 		}

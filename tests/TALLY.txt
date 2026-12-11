@@ -545,3 +545,22 @@ after the evidence commit, this file is one commit behind that SHA by design.
   Linux: go test ./... and go vet ./... pass.
   Mac arm64: go test ./internal/ui ./internal/overlay/inference ./internal/snapshot
     passes; rebuilt screenshot at102 columns contains T/S. Counter producer unchanged.
+
+## Live view and telemetry (2026-12-10)
+  Linux amd64 and native macOS arm64 (cgo): go test -count=1 ./... passed
+    in all 27 packages with tests on each platform. go vet ./... passed on both.
+  Linux race run: callrate, classify, join, all overlays, proc, snapshot and ui
+    passed (14 packages).
+  Both platforms: the built CLI produced schema-2 JSON and 80x30 table and
+    graph frames. The table included the T/S column at 80 columns.
+  Native macOS backend discovery: before the candidate-list fix, a controlled
+    Conflux process appeared without its model. After the fix, --json reported
+    the model alias from its HTTP endpoint. Native tests also exercise argv
+    collection under the supported backend executable names.
+  UI regression tests cover the default live view, the d toggle in both panes,
+    and selection binding when a pending action's row becomes inactive.
+  Review regressions: short Codex rollouts and records spanning the metadata
+    boundary retain their rates, including across repeat reads. TGI fixtures
+    cover launcher defaults, environment overrides and a separate metrics port.
+    Backend detection ignores model-server names in Codex prompts and editor
+    arguments.

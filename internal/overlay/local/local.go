@@ -1,8 +1,5 @@
-// Package local decorates local inference backends with what their systemd
-// unit says they are. The classifier names a llama-server row from its
-// cgroup (hermes-qwen38 -> qwen38); the unit's Description is the human
-// line ("Iris: Qwen3.8-27B GPU-resident, ...") and lives in a file, so it is
-// an overlay, read off-tick and cached per unit.
+// Package local decorates local inference backends with systemd unit
+// descriptions, read off-tick and cached per unit.
 package local
 
 import (
@@ -15,10 +12,20 @@ import (
 	"github.com/Tuklus-Labs/aitop/internal/types"
 )
 
-// localComms are the comms the classifier can file under locals. python is
-// here for talaria and the model proxy; a python under some other unit just
-// gains that unit's description as its title, which is never wrong.
-var localComms = map[string]bool{"llama-server": true, "local-brain": true, "ollama": true, "vllm": true, "python": true, "python3": true}
+// Python backends receive the description of their systemd unit.
+var localComms = map[string]bool{"llama-server": true, "local-brain": true, "llamafile": true, "llama-swap": true, "koboldcpp": true, "local-ai": true, "ollama": true, "vllm": true, "sglang": true, "python": true, "python3": true, "trtllm-serve": true, "tritonserver": true, "ovms": true}
+
+func isLocalComm(comm string) bool {
+	if localComms[comm] {
+		return true
+	}
+	for _, prefix := range []string{"conflux", "vllm", "text-generation-"} {
+		if strings.HasPrefix(comm, prefix) {
+			return true
+		}
+	}
+	return false
+}
 
 var (
 	mu    sync.Mutex
@@ -37,8 +44,8 @@ func UnitDirs() []string {
 }
 
 // Collect scans procRoot for local backend comms and emits one overlay per
-// pid whose unit has a Description. It also walks unitDirs for llama-server
-// and vLLM unit files with no pid (the dark roster). unitDirs nil means UnitDirs().
+// pid whose unit has a Description. It also walks unitDirs for supported
+// backend unit files with no pid (the dark roster). unitDirs nil means UnitDirs().
 func Collect(procRoot string, unitDirs []string) []types.Overlay {
 	if procRoot == "" {
 		procRoot = "/proc"
@@ -64,7 +71,7 @@ func Collect(procRoot string, unitDirs []string) []types.Overlay {
 				continue
 			}
 			comm, err := os.ReadFile(filepath.Join(procRoot, e.Name(), "comm"))
-			if err != nil || !localComms[strings.TrimSpace(string(comm))] {
+			if err != nil || !isLocalComm(strings.TrimSpace(string(comm))) {
 				continue
 			}
 			cg, err := os.ReadFile(filepath.Join(procRoot, e.Name(), "cgroup"))
@@ -161,7 +168,16 @@ func parseUnitMeta(raw []byte) (desc, exec string) {
 }
 
 func localExec(exec string) bool {
-	return strings.Contains(exec, "llama-server") || strings.Contains(exec, "vllm")
+	for _, needle := range []string{
+		"llama-server", "local-brain", "llamafile", "llama-swap", "koboldcpp",
+		"vllm", "sglang", "conflux", "ollama", "local-ai", "text-generation-",
+		"trtllm-serve", "tritonserver", "ovms", "tabbyapi",
+	} {
+		if strings.Contains(exec, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // Description reads Description= from the first unit file found for unit.

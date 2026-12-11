@@ -3,6 +3,7 @@ package claude
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -707,3 +708,188 @@ func TestLifetimeUsageIsIncremental(t *testing.T) {
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+// Call-rate fixtures. Shapes follow what CLI 2.1.330 to 2.1.336 writes: an
+// "api-request" record when the request leaves, then one "assistant" line per
+// content block, each naming that record in requestRef.
+var rateBase = time.Date(2026, 12, 5, 4, 0, 0, 0, time.UTC)
+
+func stamp(sec float64) string {
+	return rateBase.Add(time.Duration(math.Round(sec*1000)) * time.Millisecond).Format("2006-01-02T15:04:05.000Z")
+}
+
+func reqLine(id string, sec float64) string {
+	return `{"type":"api-request","sessionId":"s","id":"` + id + `","timestamp":"` + stamp(sec) + `","querySource":"sdk"}` + "\n"
+}
+
+func replyLine(msg, ref string, sec float64, out int64) string {
+	return `{"type":"assistant","timestamp":"` + stamp(sec) + `","requestRef":"` + ref + `","message":{"id":"` + msg +
+		`","model":"claude-opus-5","usage":{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":` + itoa(out) + `}}}` + "\n"
+}
+
+func rateOf(t *testing.T, c *Collector, path string) (float64, bool) {
+	t.Helper()
+	tr, ok := c.transcript(path)
+	if !ok {
+		t.Fatalf("setup: transcript %s unreadable", path)
+	}
+	return tr.rate, tr.hasRate
+}
+
+func rateTranscript(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "t.jsonl")
+	if err := os.WriteFile(path, []byte(body), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func appendTranscript(t *testing.T, path, body string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// msg_a: sent 0 s, blocks land at 4 s and 6 s, 300 tokens: a 6 s call.
+// msg_b: sent 7 s, lands at 11 s, 100 tokens: a 4 s call.
+// Pooled 400/10 = 40. Every wrong reading lands elsewhere: mean of per-call
+// rates 37.5, ending msg_a at its first block 50, starting msg_b at the tool
+// result (6.5 s) 38.1, counting msg_a's usage once per line 70.
+func TestCallRatePoolsRepliesAgainstTheirRequests(t *testing.T) {
+	body := reqLine("r1", 0) +
+		replyLine("msg_a", "r1", 4, 300) +
+		`{"type":"user","timestamp":"` + stamp(4.5) + `","message":{"role":"user","content":[{"type":"tool_result"}]}}` + "\n" +
+		replyLine("msg_a", "r1", 6, 300) +
+		`{"type":"user","timestamp":"` + stamp(6.5) + `","message":{"role":"user","content":[{"type":"tool_result"}]}}` + "\n" +
+		reqLine("r2", 7) +
+		// Decoys that pass the byte prefilter and must be dropped by record
+		// type: each reuses r2's id with a later time, which would shorten
+		// msg_b's call if it were taken for a request.
+		`{"type":"api-request-blob","id":"r2","timestamp":"` + stamp(10.5) + `","kind":"api-request"}` + "\n" +
+		`{"type":"user","id":"r2","timestamp":"` + stamp(10.6) + `","note":"api-request","role":"assistant"}` + "\n" +
+		replyLine("msg_b", "r2", 11, 100)
+	c := New()
+	path := rateTranscript(t, body)
+	got, ok := rateOf(t, c, path)
+	if !ok || got < 39.999 || got > 40.001 {
+		t.Fatalf("claude-call-rate-is-pooled-request-to-last-block violated: got %v (known=%v) want 40", got, ok)
+	}
+	c.mu.Lock()
+	open := len(c.cache[path].life.reqs)
+	c.mu.Unlock()
+	if open != 0 {
+		t.Fatalf("claude-answered-request-is-closed violated: %d requests still open after both were answered", open)
+	}
+	var ov types.Overlay
+	applyTranscript(&ov, transcript{rate: got, hasRate: ok})
+	if ov.TokPerSec == nil || *ov.TokPerSec != got {
+		t.Fatalf("claude-call-rate-reaches-overlay violated: %v", ov.TokPerSec)
+	}
+}
+
+// A reply whose request record is missing has no known start. The rate stays
+// unknown; it is never estimated from the record that happens to sit before it.
+func TestCallRateUnknownWithoutRequestRecord(t *testing.T) {
+	body := `{"type":"user","timestamp":"` + stamp(0) + `","message":{"role":"user","content":"hi"}}` + "\n" +
+		replyLine("msg_a", "gone", 5, 500) +
+		`{"type":"assistant","timestamp":"` + stamp(9) + `","message":{"id":"msg_b","model":"claude-opus-5","usage":{"input_tokens":1,"output_tokens":90}}}` + "\n"
+	c := New()
+	if got, ok := rateOf(t, c, rateTranscript(t, body)); ok {
+		t.Fatalf("claude-call-rate-never-guesses-a-start violated: got %v", got)
+	}
+	var ov types.Overlay
+	applyTranscript(&ov, transcript{})
+	if ov.TokPerSec != nil {
+		t.Fatalf("claude-unknown-rate-is-nil violated: %v", *ov.TokPerSec)
+	}
+}
+
+// Refusals and API errors are written by the CLI as "<synthetic>" replies with
+// zero usage. One must not become a zero-token call that drags the rate down.
+func TestCallRateIgnoresSyntheticReplies(t *testing.T) {
+	body := reqLine("r1", 0) + replyLine("msg_a", "r1", 5, 500) +
+		reqLine("r2", 6) +
+		`{"type":"assistant","timestamp":"` + stamp(26) + `","requestRef":"r2","message":{"id":"msg_syn","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}}}` + "\n"
+	c := New()
+	got, ok := rateOf(t, c, rateTranscript(t, body))
+	if !ok || got < 99.999 || got > 100.001 {
+		t.Fatalf("claude-call-rate-skips-synthetic violated: got %v (known=%v) want 100", got, ok)
+	}
+}
+
+// The second parse reads only appended bytes, so the timing state has to
+// survive between parses: a block that lands later extends its own call, and
+// a request seen in one parse is answered in the next.
+func TestCallRateIsIncremental(t *testing.T) {
+	path := rateTranscript(t, reqLine("r1", 0)+replyLine("msg_a", "r1", 2, 100))
+	c := New()
+	if got, ok := rateOf(t, c, path); !ok || got < 49.999 || got > 50.001 {
+		t.Fatalf("setup: got %v (known=%v) want 50", got, ok)
+	}
+	// msg_a's last block lands at 4 s (100 tokens over 4 s), and r2 leaves.
+	appendTranscript(t, path, replyLine("msg_a", "r1", 4, 100)+reqLine("r2", 10))
+	if got, ok := rateOf(t, c, path); !ok || got < 24.999 || got > 25.001 {
+		t.Fatalf("claude-call-rate-later-block-extends-its-call violated: got %v (known=%v) want 25", got, ok)
+	}
+	// r2 is answered in a third parse: 6 s, 500 tokens. Pooled 600/10 = 60.
+	appendTranscript(t, path, replyLine("msg_b", "r2", 16, 500))
+	if got, ok := rateOf(t, c, path); !ok || got < 59.999 || got > 60.001 {
+		t.Fatalf("claude-call-rate-request-survives-between-parses violated: got %v (known=%v) want 60", got, ok)
+	}
+}
+
+// Two slow calls, then twelve fast ones. Only the newest ten are pooled.
+func TestCallRateKeepsOnlyTheNewestCalls(t *testing.T) {
+	body := reqLine("old1", 0) + replyLine("msg_old1", "old1", 100, 100) +
+		reqLine("old2", 100) + replyLine("msg_old2", "old2", 200, 100)
+	for i := 0; i < 12; i++ {
+		at := 1000 + float64(i)*2
+		n := itoa(int64(i))
+		body += reqLine("r"+n, at) + replyLine("msg_"+n, "r"+n, at+1, 200)
+	}
+	c := New()
+	got, ok := rateOf(t, c, rateTranscript(t, body))
+	if !ok || got < 199.999 || got > 200.001 {
+		t.Fatalf("claude-call-rate-window-is-newest-ten violated: got %v (known=%v) want 200", got, ok)
+	}
+	c.mu.Lock()
+	n := 0
+	for _, e := range c.cache {
+		n = len(e.life.calls)
+	}
+	c.mu.Unlock()
+	if n != 10 {
+		t.Fatalf("claude-call-rate-state-is-bounded violated: %d calls kept", n)
+	}
+}
+
+// Requests that never get a reply in the transcript must not pile up.
+func TestCallRateOpenRequestsAreBounded(t *testing.T) {
+	var body string
+	for i := 0; i < maxOpenReqs*3; i++ {
+		body += reqLine("orphan"+itoa(int64(i)), float64(i))
+	}
+	last := float64(maxOpenReqs * 3)
+	body += reqLine("live", last) + replyLine("msg_a", "live", last+2, 100)
+	c := New()
+	path := rateTranscript(t, body)
+	got, ok := rateOf(t, c, path)
+	if !ok || got < 49.999 || got > 50.001 {
+		t.Fatalf("claude-call-rate-newest-request-survives-eviction violated: got %v (known=%v) want 50", got, ok)
+	}
+	c.mu.Lock()
+	open := len(c.cache[path].life.reqs)
+	c.mu.Unlock()
+	if open > maxOpenReqs {
+		t.Fatalf("claude-open-requests-are-bounded violated: %d open, cap %d", open, maxOpenReqs)
+	}
+}

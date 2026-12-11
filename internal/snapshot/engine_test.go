@@ -234,3 +234,216 @@ func TestEngineStopsOnContextCancellation(t *testing.T) {
 		t.Fatalf("engine-stops-on-context-cancellation rule violated: Wait did not return after cancel interval=%s", e.Interval)
 	}
 }
+
+// The tick keeps one Walker for the engine's life. A process's details are
+// read on the tick it appears and not again until they are a second old, so a
+// tick does not pay for every candidate's cmdline, cwd and cgroup. A Walker
+// made new on each tick would show the changed cmdline on the next tick.
+func TestTickKeepsProcessDetailsForASecond(t *testing.T) {
+	root := attachProcRoot(t, 20, 100)
+	cmdline := filepath.Join(root, "20", "cmdline")
+	write := func(arg string) {
+		t.Helper()
+		if err := os.WriteFile(cmdline, []byte("claude\x00"+arg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	arg := func(e *Engine) string {
+		t.Helper()
+		var find func(rows []types.Row) (string, bool)
+		find = func(rows []types.Row) (string, bool) {
+			for _, r := range rows {
+				if r.Process.PID == 20 && len(r.Process.Cmdline) == 2 {
+					return r.Process.Cmdline[1], true
+				}
+				if v, ok := find(r.Children); ok {
+					return v, true
+				}
+			}
+			return "", false
+		}
+		v, ok := find(e.Snapshot().Rows)
+		if !ok {
+			t.Fatalf("setup: pid 20 with a two-word cmdline is not in the frame: %+v", e.Snapshot().Rows)
+		}
+		return v
+	}
+	t0 := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	write("--old")
+	e := &Engine{ProcRoot: root}
+	e.tickProcAt(t0)
+	if got := arg(e); got != "--old" {
+		t.Fatalf("setup: tick 1 read %q", got)
+	}
+	write("--new")
+	for ms := 100; ms <= 900; ms += 100 {
+		e.tickProcAt(t0.Add(time.Duration(ms) * time.Millisecond))
+		if got := arg(e); got != "--old" {
+			t.Fatalf("tick-keeps-process-details-for-a-second violated: the tick at +%dms read the cmdline again (%q)", ms, got)
+		}
+	}
+	e.tickProcAt(t0.Add(time.Second))
+	if got := arg(e); got != "--new" {
+		t.Fatalf("tick-refreshes-process-details-after-a-second violated: the tick at +1s still has %q", got)
+	}
+}
+
+// A claude process started with its own CLAUDE_CONFIG_DIR (a seat driving the
+// CLI against another backend) is a row like any other: the engine finds the
+// directory through the process, on the first refresh before any frame exists
+// and from the frame after that, and the one-shot capture does the same.
+func TestOverlayFindsASeatSessionThroughItsProcess(t *testing.T) {
+	const pid = 20
+	root := attachProcRoot(t, pid, 100)
+	def, seat := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "20", "environ"), []byte("HOME=/home/u\x00CLAUDE_CONFIG_DIR="+seat+"\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(seat, "sessions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cwd := "/home/u/work"
+	sidecar := `{"pid":20,"sessionId":"s-seat","cwd":"` + cwd + `","kind":"interactive","entrypoint":"sdk-cli","status":"busy"}`
+	if err := os.WriteFile(filepath.Join(seat, "sessions", "20.json"), []byte(sidecar), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(seat, "projects", "-home-u-work")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"type":"api-request","id":"r1","timestamp":"2026-12-05T07:05:24.000Z"}` + "\n" +
+		`{"type":"assistant","timestamp":"2026-12-05T07:05:29.000Z","requestRef":"r1","message":{"id":"m1","model":"deepseek-v4.1-flash","usage":{"input_tokens":10,"output_tokens":1000}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "s-seat.jsonl"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	model := func(rows []types.Row) (string, *float64) {
+		var find func(rows []types.Row) (string, *float64, bool)
+		find = func(rows []types.Row) (string, *float64, bool) {
+			for _, r := range rows {
+				if r.Process.PID == pid {
+					return r.Overlay.Model, r.Overlay.TokPerSec, true
+				}
+				if m, v, ok := find(r.Children); ok {
+					return m, v, true
+				}
+			}
+			return "", nil, false
+		}
+		m, v, ok := find(rows)
+		if !ok {
+			t.Fatalf("setup: pid %d is not in the frame", pid)
+		}
+		return m, v
+	}
+	check := func(when string, rows []types.Row) {
+		t.Helper()
+		m, v := model(rows)
+		if m != "deepseek-v4.1-flash" || v == nil || *v < 199.9 || *v > 200.1 {
+			t.Fatalf("seat-session-is-found-through-its-process violated (%s): model=%q rate=%v", when, m, v)
+		}
+	}
+	// First refresh: no frame yet.
+	e := &Engine{ProcRoot: root, ClaudeHome: def}
+	e.RefreshOverlay()
+	e.tickProc()
+	check("refresh before the first frame", e.Snapshot().Rows)
+	// Later refresh: the processes come from the frame, not from another walk
+	// of /proc. With the process's stat gone a walk no longer sees it; the
+	// frame still holds it, and the refresh still finds its session.
+	if err := os.Rename(filepath.Join(root, "20", "stat"), filepath.Join(root, "20", "stat.away")); err != nil {
+		t.Fatal(err)
+	}
+	e.RefreshOverlay()
+	found := false
+	for _, ov := range e.overlays.Load().([]types.Overlay) {
+		found = found || (ov.PID == pid && ov.Model == "deepseek-v4.1-flash")
+	}
+	if !found {
+		t.Fatalf("overlay-refresh-takes-processes-from-the-frame violated: the seat session is gone from the overlays after a refresh with no walkable process")
+	}
+	if err := os.Rename(filepath.Join(root, "20", "stat.away"), filepath.Join(root, "20", "stat")); err != nil {
+		t.Fatal(err)
+	}
+	e.tickProc()
+	check("refresh from the frame", e.Snapshot().Rows)
+	rows, err := Capture(root, "", def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("one-shot capture", rows)
+}
+
+// A Hermes gateway is rated from its own call log: the frame's row for the
+// gateway process carries the model and the rate of the session that called
+// last, from the first refresh on and in the one-shot capture. A gateway whose
+// comm says nothing (python3 running hermes_cli) is found the same way,
+// because the processes are classified before the first frame too.
+func TestOverlayRatesAHermesGatewayFromItsLog(t *testing.T) {
+	for _, tc := range []struct{ comm, cmdline string }{
+		{"hermes", ""},
+		{"python3", "python3\x00-m\x00hermes_cli.main\x00gateway\x00run"},
+	} {
+		const pid = 30
+		root, home := t.TempDir(), filepath.Join(t.TempDir(), "hermes-home")
+		dir := filepath.Join(root, "30")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stat := "30 (" + tc.comm + ") S 1 30 30 0 -1 4194304 100 0 0 0 5 3 0 0 20 0 12 0 4242 1000000 5000\n"
+		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "cmdline"), []byte(tc.cmdline), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "environ"), []byte("HOME=/home/u\x00HERMES_HOME="+home+"\x00"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(home, "logs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		state := `{"pid":30,"kind":"hermes-gateway","start_time":4242,"hermes_home":"` + home + `","gateway_state":"running"}`
+		if err := os.WriteFile(filepath.Join(home, "gateway_state.json"), []byte(state), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		log := "2026-12-05 00:00:10,000 INFO [s1] agent.conversation_loop: API call #1: model=deepseek-v4.1-flash provider=ollama-cloud in=5000 out=600 total=5600 latency=4.0s\n" +
+			"2026-12-05 00:00:20,000 INFO [s1] agent.conversation_loop: API call #2: model=deepseek-v4.1-flash provider=ollama-cloud in=5600 out=400 total=6000 latency=6.0s\n"
+		if err := os.WriteFile(filepath.Join(home, "logs", "agent.log"), []byte(log), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		check := func(when string, rows []types.Row) {
+			t.Helper()
+			var find func(rows []types.Row) (types.Overlay, bool)
+			find = func(rows []types.Row) (types.Overlay, bool) {
+				for _, r := range rows {
+					if r.Process.PID == pid {
+						return r.Overlay, true
+					}
+					if ov, ok := find(r.Children); ok {
+						return ov, true
+					}
+				}
+				return types.Overlay{}, false
+			}
+			ov, ok := find(rows)
+			if !ok {
+				t.Fatalf("setup (%s, comm %s): pid %d is not in the frame", when, tc.comm, pid)
+			}
+			if ov.Model != "deepseek-v4.1-flash" || ov.TokPerSec == nil || *ov.TokPerSec < 99.9 || *ov.TokPerSec > 100.1 || ov.TokensUsed == nil || *ov.TokensUsed != 5600 {
+				t.Fatalf("hermes-gateway-row-is-rated-from-its-log violated (%s, comm %s): model=%q rate=%v tokens=%v", when, tc.comm, ov.Model, ov.TokPerSec, ov.TokensUsed)
+			}
+		}
+		e := &Engine{ProcRoot: root}
+		e.RefreshOverlay()
+		e.tickProc()
+		check("refresh before the first frame", e.Snapshot().Rows)
+		e.RefreshOverlay()
+		e.tickProc()
+		check("refresh from the frame", e.Snapshot().Rows)
+		rows, err := Capture(root, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		check("one-shot capture", rows)
+	}
+}

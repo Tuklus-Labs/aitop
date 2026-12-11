@@ -3,7 +3,10 @@
 package proc
 
 import (
+	"context"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"syscall"
 	"testing"
@@ -11,6 +14,38 @@ import (
 
 	"github.com/Tuklus-Labs/aitop/internal/types"
 )
+
+func TestDarwinBackendProcessesKeepTheirArgv(t *testing.T) {
+	body, err := os.ReadFile("/bin/sleep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range backendExecutableNames {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			exe := filepath.Join(dir, name)
+			if err := os.WriteFile(exe, body, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			// A copied Apple platform binary needs its own signature.
+			if out, err := exec.Command("/usr/bin/codesign", "--force", "--sign", "-", exe).CombinedOutput(); err != nil {
+				t.Fatalf("sign test helper: %v: %s", err, out)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, exe, "15")
+			cmd.Dir = dir
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+			p, ok := nativeFullProcess(int32(cmd.Process.Pid))
+			if !ok || !reflect.DeepEqual(p.Cmdline, []string{exe, "15"}) || p.Exe == "" || p.CWD == "" {
+				t.Fatalf("native-backend-process-details-are-collected violated: executable=%q ok=%v process=%+v", name, ok, p)
+			}
+		})
+	}
+}
 
 func TestDarwinWalkFindsTheTestProcess(t *testing.T) {
 	procs, err := Walk("")

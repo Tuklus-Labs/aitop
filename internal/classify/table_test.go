@@ -262,3 +262,15 @@ func TestVLLMIsALocalRow(t *testing.T) {
 		t.Fatalf("vllm-module-is-a-local-row violated: %+v", got)
 	}
 }
+
+func TestInfrastructureHelpersDoNotBecomeSessions(t *testing.T) {
+	for _, p := range []types.Process{
+		{Comm: "ChatGPT", Cmdline: []string{"/usr/lib/chatgpt/ChatGPT --type=broker"}},
+		{Comm: "sh", Cmdline: []string{"/bin/sh", "/home/guest/.hermes/hermes-agent/hermes_cli/process_supervisor.sh", "123"}},
+		{Comm: "codex", Cmdline: []string{"codex", "-c", "forced_login_method=chatgpt", "exec-server", "--concurrent-requests", "32"}},
+	} {
+		if got := ClassifyWithParent(p, types.Process{Comm: "ChatGPT"}); got.Role != types.RoleIgnore {
+			t.Errorf("%s helper must fold into its owner, got %s for %q", p.Comm, got.Role, p.Cmdline)
+		}
+	}
+}

@@ -48,12 +48,12 @@ const emaAlpha = 0.05 // ~2s at 100ms ticks: rows stop jittering, numbers stay l
 // shaper holds the cross-frame state the table needs: smoothed CPU for sort
 // stability and which keys are collapsed.
 type shaper struct {
-	ema       map[string]float64
-	collapsed map[string]bool
-	sort      sortKey
-	reverse   bool
-	filter    string
-	showDone  bool // include finished subagents in the tree
+	ema          map[string]float64
+	collapsed    map[string]bool
+	sort         sortKey
+	reverse      bool
+	filter       string
+	showInactive bool // show offline units, quiet sessions and finished children
 }
 
 func newShaper() *shaper {
@@ -187,7 +187,7 @@ func (s *shaper) mkLine(r types.Row, host proc.HostSample, now time.Time, depth 
 func (s *shaper) visibleChildren(r types.Row) int {
 	n := 0
 	for _, c := range r.Children {
-		if s.showDone || !c.OverlayOnly || c.Overlay.SubagentStatus == "running" || c.Overlay.SubagentStatus == "" {
+		if s.showInactive || !c.OverlayOnly || c.Overlay.SubagentStatus == "running" || c.Overlay.SubagentStatus == "" {
 			n++
 		}
 	}
@@ -197,7 +197,7 @@ func (s *shaper) visibleChildren(r types.Row) int {
 func (s *shaper) childLines(r types.Row, host proc.HostSample, now time.Time, depth int) []line {
 	var kids []types.Row
 	for _, c := range r.Children {
-		if s.showDone || !c.OverlayOnly || c.Overlay.SubagentStatus == "running" || c.Overlay.SubagentStatus == "" {
+		if s.showInactive || !c.OverlayOnly || c.Overlay.SubagentStatus == "running" || c.Overlay.SubagentStatus == "" {
 			kids = append(kids, c)
 		}
 	}
